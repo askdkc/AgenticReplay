@@ -5,8 +5,8 @@
  * Install only the root CLI tarball, offline with an empty cache. The public package must bundle
  * its runtime dependencies rather than rely on unpublished workspace packages in the registry.
  */
-import { mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join, dirname } from 'node:path';
+import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { basename, join, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -20,7 +20,6 @@ import { verifyToolCorrelation } from './tool-correlation-smoke.mjs';
 
 const exec = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const packDir = await mkdtemp(join(tmpdir(), 'agenticreplay-smoke-pack-'));
 const consumerDir = await mkdtemp(join(tmpdir(), 'agenticreplay-smoke-consumer-'));
 const npmCache = await mkdtemp(join(tmpdir(), 'agenticreplay-smoke-cache-'));
 const node = process.execPath;
@@ -45,9 +44,6 @@ function commandOptions(cwd, env = {}) {
   };
 }
 
-await mkdir(packDir, { recursive: true });
-await mkdir(consumerDir, { recursive: true });
-
 const rootManifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const packageDirs = (await readdir(join(root, 'packages'), { withFileTypes: true }))
   .filter((entry) => entry.isDirectory())
@@ -65,24 +61,37 @@ const packages = manifests.filter((item) => item?.manifest?.name && item.manifes
 if (packages.length === 0 || !rootManifest.workspaces)
   throw new Error('no public workspace packages found');
 
-await run('npm', ['pack', '--pack-destination', packDir, '--cache', npmCache, '--silent']);
-const tarballs = (await readdir(packDir))
-  .filter((name) => name.endsWith('.tgz'))
-  .map((name) => join(packDir, name));
-if (tarballs.length !== 1) throw new Error(`packed ${tarballs.length} packages, expected one CLI`);
+async function packCli() {
+  const packDir = await mkdtemp(join(tmpdir(), 'agenticreplay-smoke-pack-'));
+  await run('npm', ['pack', '--pack-destination', packDir, '--cache', npmCache, '--silent']);
+  const tarballs = (await readdir(packDir)).filter((name) => name.endsWith('.tgz'));
+  if (tarballs.length !== 1)
+    throw new Error(`packed ${tarballs.length} packages, expected one CLI`);
+  return join(packDir, tarballs[0]);
+}
+
+const archive = process.argv[2] ? resolve(process.argv[2]) : await packCli();
 
 await writeFile(
   join(consumerDir, 'package.json'),
   JSON.stringify({ name: 'agenticreplay-installed-smoke', private: true, type: 'module' }, null, 2),
 );
-await exec('npm', ['install', '--offline', '--no-audit', '--no-fund', ...tarballs], {
+await exec('npm', ['install', '--offline', '--no-audit', '--no-fund', archive], {
   ...commandOptions(consumerDir, { npm_config_cache: npmCache }),
 });
 
 // Check the physical bundled dependency, not just the source lockfile.
-const packedRequire = createRequire(
-  join(consumerDir, 'node_modules', 'agenticreplay', 'package.json'),
-);
+const consumerRequire = createRequire(join(consumerDir, 'package.json'));
+const packedRequire = createRequire(consumerRequire.resolve('agenticreplay'));
+const proxyRequire = createRequire(packedRequire.resolve('@agenticreplay/proxy'));
+const wsVersion = proxyRequire('ws/package.json').version;
+const stableWs8 = /^8\.(\d+)\.(\d+)$/.exec(wsVersion);
+if (
+  !stableWs8 ||
+  Number(stableWs8[1]) < 23 ||
+  (Number(stableWs8[1]) === 23 && Number(stableWs8[2]) < 1)
+)
+  throw new Error(`installed proxy resolves ws@${wsVersion}, expected >=8.23.1 <9`);
 const ajvRequire = createRequire(packedRequire.resolve('ajv'));
 const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
 if (ajvRequire('fast-uri/package.json').version !== lock.packages['node_modules/fast-uri'].version)
@@ -322,7 +331,8 @@ try {
     JSON.stringify(
       {
         packages: packages.map((item) => item.manifest.name),
-        tarballs: tarballs.map((path) => path.split('/').pop()),
+        tarballs: [basename(archive)],
+        wsVersion,
         consumerDir,
         runId,
         checks: [

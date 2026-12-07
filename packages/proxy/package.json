@@ -21,7 +21,7 @@
     "@agenticreplay/plugin-api": "0.1.33",
     "@agenticreplay/providers": "0.1.33",
     "@agenticreplay/schema": "0.1.33",
-    "ws": "^8.22.1"
+    "ws": "^8.23.1"
   },
   "engines": {
     "node": ">=24.0.0"
