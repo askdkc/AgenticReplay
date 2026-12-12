@@ -279,7 +279,7 @@ export class UnclaimedPaths {
   readonly #paths = new Set<string>();
   constructor(private readonly bodyLimit = DEFAULT_MAX_CAPTURED_BYTES) {}
 
-  /** Warn about this exchange if it is the first on its path, and remember the path. */
+  /** Report each problem once per path and remember the affected paths. */
   note(out: Output, exchange: NetExchange): void {
     warnUnclaimed(out, this.#reported, this.#paths, exchange, this.bodyLimit);
   }
@@ -294,8 +294,16 @@ export class UnclaimedPaths {
   }
 }
 
+function captureProblem(exchange: NetExchange) {
+  if (exchange.requestTruncated) return 'request_too_large';
+  if (exchange.responseTruncated) return 'response_too_large';
+  if (!exchange.responseComplete) return 'response_incomplete';
+  if (exchange.matchedDialect !== undefined) return 'model_projection_failed';
+  return 'unclaimed_path';
+}
+
 /**
- * A call that looked like a model request and was not understood.
+ * A call that looked like a model request but produced only network evidence.
  *
  * Traffic on a path no dialect claims is recorded as `net.*`: agenticreplay holds the bytes but not their
  * meaning, so it can neither match the request on replay nor rewrite its model on a fork. Strict
@@ -314,10 +322,7 @@ function warnUnclaimed(
   bodyLimit: number,
 ): void {
   if (exchange.method !== 'POST') return;
-  // A retrieval rule claimed it, so every word of the warning below is false about this call: it
-  // is not unclaimed, it does replay, and there is no dialect to go and write. Recording an
-  // index build printed one of these per endpoint and told the operator the run could not be
-  // reproduced, at the moment agenticreplay had just made sure it could.
+  // Successfully projected model and retrieval calls already have a replay record.
   if (exchange.modelDialect !== undefined) return;
   // No response ever arrived, so this one is not evidence that a path went unrecognised. It is
   // kept as network traffic because an exchange with nothing to replay cannot be a model exchange
@@ -343,35 +348,52 @@ function warnUnclaimed(
   }
 
   const path = exchange.path.split('?')[0] ?? exchange.path;
-  const key = `${exchange.host}:${exchange.port}${path}`;
+  const rule = exchange.intercepted === false ? 'proxy' : 'tls';
+  const problem = captureProblem(exchange);
+  const key = `${problem}:${exchange.host}:${exchange.port}${path}`;
   if (reported.has(key)) return;
   reported.add(key);
   paths.add(path);
 
-  // A body cut mid-JSON at the capture limit is a different fact from a path nobody claims, and
-  // the advice differs with it: no dialect can read a truncated body, so writing one changes
-  // nothing. Driving a 1.2 MiB request through an intercepted host printed the wrong one of these
-  // -- `no wire dialect claims this path`, about a path the openai dialect had claimed all along.
-  // `tls.` only where TLS was actually terminated. The same fact reached by the plaintext route
-  // is not a fact about TLS, and a rule named for a mechanism that was not used sends the reader
-  // looking for an interception they never turned on.
-  const rule = exchange.intercepted === false ? 'proxy' : 'tls';
-  if (exchange.requestTruncated) {
-    out.warn(`${rule}.request_too_large`, {
-      host: exchange.host,
-      path: exchange.path,
+  const event = `${rule}.${problem}`;
+  const fields = {
+    host: exchange.host,
+    path,
+    ...(exchange.matchedDialect === undefined ? {} : { dialect: exchange.matchedDialect }),
+  };
+  if (problem === 'request_too_large' || problem === 'response_too_large') {
+    const side = problem === 'request_too_large' ? 'request' : 'response';
+    out.warn(event, {
+      ...fields,
       limit_bytes: bodyLimit,
-      detail:
-        'the request body exceeded the capture budget, so no model exchange could be recorded',
+      detail: `the ${side} body exceeded the capture budget, so no model exchange could be recorded`,
       consequence: 'capture is incomplete; the omitted body is not eligible for replay',
       next: 'increase --max-body-bytes or --max-buffered-bytes and record again for a complete trace',
     });
     return;
   }
 
-  out.warn(`${rule}.unclaimed_path`, {
-    host: exchange.host,
-    path: exchange.path,
+  if (problem === 'response_incomplete') {
+    out.warn(event, {
+      ...fields,
+      detail: exchange.abandoned
+        ? 'the client disconnected before the response finished'
+        : 'the response ended before capture completed',
+      consequence: 'the partial response is excluded from model replay',
+      next: 'record again and let the response finish',
+    });
+    return;
+  }
+  if (problem === 'model_projection_failed') {
+    out.warn(event, {
+      ...fields,
+      detail: 'the path matched a dialect, but the exchange could not be recorded as a model call',
+      next: 'inspect the recorded network exchange with agenticreplay show',
+    });
+    return;
+  }
+  out.warn(event, {
+    ...fields,
     detail:
       exchange.intercepted === false
         ? 'forwarded and recorded, but no wire dialect claims this path'

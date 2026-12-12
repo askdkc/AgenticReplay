@@ -45,7 +45,7 @@ describe('agenticreplay record --tls-intercept', () => {
   let ambient: Record<string, string | undefined>;
 
   async function startOrigin(
-    handler: (path: string) => { status: number; body: string } | undefined,
+    handler: (path: string) => { status: number; body: string; streaming?: boolean } | undefined,
   ): Promise<{ port: number; close: () => Promise<void> }> {
     const issued = originCa.issue('127.0.0.1');
     const server = createHttpsServer({ key: issued.keyPem, cert: issued.certPem }, (req, res) => {
@@ -57,6 +57,11 @@ describe('agenticreplay record --tls-intercept', () => {
         // client that leaves early puts it in -- request decrypted, no response header ever sent
         // -- deterministically, rather than by racing a fast origin.
         if (!reply) return;
+        if (reply.streaming) {
+          res.writeHead(reply.status, { 'content-type': 'text/event-stream' });
+          res.write(reply.body);
+          return;
+        }
         res.writeHead(reply.status, { 'content-type': 'application/json' });
         res.end(reply.body);
       });
@@ -77,10 +82,13 @@ describe('agenticreplay record --tls-intercept', () => {
     resultOut = join(scratch, 'results.json');
     keyOut = join(scratch, 'stolen-ca.key');
 
-    model = await startOrigin((path) => ({
-      status: 200,
-      body: JSON.stringify({ served: path, note: 'MODEL-BODY-MARKER' }),
-    }));
+    model = await startOrigin((path) => {
+      if (path === '/v1/responses?large')
+        return { status: 200, body: JSON.stringify({ output: ['x'.repeat(1024 * 1024)] }) };
+      if (path === '/v1/responses')
+        return { status: 200, streaming: true, body: 'data: {"type":"response.created"}\n\n' };
+      return { status: 200, body: JSON.stringify({ served: path, note: 'MODEL-BODY-MARKER' }) };
+    });
     bank = await startOrigin((path) =>
       path === '/v3/never'
         ? undefined
@@ -348,6 +356,40 @@ describe('agenticreplay record --tls-intercept', () => {
     expect(printed).not.toContain('tls.unclaimed_path');
     expect(printed).not.toContain('plugins.md');
     expect(duringChild).toEqual([]);
+  });
+
+  it.each([
+    ['/v1/responses?large', 'tls.response_too_large'],
+    ['/v1/responses', 'tls.response_incomplete'],
+  ])('diagnoses %s without recommending a new dialect', async (path, warning) => {
+    process.env.AGENTICREPLAY_TEST_TARGETS = JSON.stringify([
+      {
+        host: '127.0.0.1',
+        port: model.port,
+        path,
+        resetDuringResponse: path === '/v1/responses',
+        method: 'POST',
+        body: '{"model":"test","input":"hello"}',
+      },
+    ]);
+    const result = await record([
+      '--max-body-bytes',
+      '1048576',
+      '--tls-intercept',
+      '--tls-hosts',
+      `127.0.0.1:${model.port}`,
+    ]);
+    const printed = lines.join('');
+    expect(printed).not.toContain('tls.unclaimed_path');
+    expect(printed).not.toContain('never called the proxy');
+    expect(printed).toContain(warning);
+    expect(printed).toContain('openai-responses');
+    if (path === '/v1/responses') {
+      expect(printed).toContain('tls.session_error');
+      expect(printed).not.toContain('h2 session');
+    }
+    expect(result.modelExchanges).toBe(0);
+    expect((await TraceReader.open(result.runDir)).manifest().capture?.status).toBe('incomplete');
   });
 
   it('stays quiet about a call the agent abandoned before the origin answered', async () => {

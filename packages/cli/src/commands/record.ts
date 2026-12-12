@@ -935,8 +935,8 @@ async function runRecording(
       out.warn('capture.empty', {
         exchanges: 0,
         cause:
-          opaque > 0
-            ? `the agent called the proxy ${opaque} time(s), on ${paths.length > 0 ? paths.join(', ') : 'unclassified paths'}; those requests are recorded as network traffic`
+          networkExchanges > 0
+            ? `the agent called the proxy ${networkExchanges} time(s), on ${paths.length > 0 ? paths.join(', ') : 'unclassified paths'}; those requests are recorded as network traffic`
             : baseUrls.length > 0
               ? 'the agent never called the proxy — it may not read a base-URL variable'
               : adapter.capture === 'config'
@@ -946,7 +946,10 @@ async function runRecording(
                   : 'this adapter captures at the transport, and interception was not on',
         ...(opaque > 0 ? { passed_through: opaque } : {}),
         set: baseUrls.join(',') || 'none',
-        next: opaque > 0 ? 'agenticreplay show to read what was forwarded' : 'agenticreplay doctor',
+        next:
+          networkExchanges > 0
+            ? 'agenticreplay show to read what was forwarded'
+            : 'agenticreplay doctor',
       });
     }
 

@@ -55,7 +55,13 @@ export async function callThroughProxy(target, trust = trustFromEnv()) {
       (response) => {
         let body = '';
         response.setEncoding('utf8');
-        response.on('data', (chunk) => (body += chunk));
+        response.on('data', (chunk) => {
+          body += chunk;
+          if (target.resetDuringResponse) {
+            socket.resetAndDestroy();
+            resolve({ status: response.statusCode, body, issuer, abandoned: true });
+          }
+        });
         response.on('end', () => {
           secure.destroy();
           resolve({ status: response.statusCode, body, issuer });

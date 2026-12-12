@@ -113,6 +113,8 @@ export interface NetExchange {
   responseComplete: boolean;
   responseError?: string;
   transformations?: CaptureTransformation[];
+  /** The path matched, but the exchange could not be projected into a replayable model call. */
+  matchedDialect?: string;
   /** Set when a recognized model dialect was also projected into a model exchange. */
   modelDialect?: string;
   /** The full size on the wire, even where the captured body was truncated. */
@@ -593,6 +595,20 @@ export function attachTlsIntercept(
    */
   const h2Servers = new Map<string, Http2SecureServer>();
 
+  // A client can drop an idle keep-alive socket with a TCP reset. Only ignore a reset
+  // after seeing a request and accounting for every response on this connection.
+  const activeResponses = new WeakMap<object, number>();
+  function beginResponse(connection: object): () => void {
+    activeResponses.set(connection, (activeResponses.get(connection) ?? 0) + 1);
+    return () => {
+      activeResponses.set(connection, activeResponses.get(connection)! - 1);
+    };
+  }
+
+  function idleReset(connection: object, error: NodeJS.ErrnoException): boolean {
+    return error.code === 'ECONNRESET' && activeResponses.get(connection) === 0;
+  }
+
   function serverFor(host: string): Http2SecureServer {
     const cached = h2Servers.get(host);
     if (cached) return cached;
@@ -614,6 +630,7 @@ export function attachTlsIntercept(
       if (req.httpVersionMajor >= 2) return;
       const req1 = req as unknown as IncomingMessage;
       const res1 = res as unknown as ServerResponse;
+      res1.once('finish', beginResponse(req1.socket));
       track(
         forward(req1, res1).catch((err: unknown) => {
           if (!res.headersSent) res.writeHead(502, { 'content-type': 'application/json' });
@@ -625,12 +642,20 @@ export function attachTlsIntercept(
     });
 
     server.on('stream', (stream: ServerHttp2Stream, headers) => {
+      const session = stream.session;
+      if (session) {
+        const complete = beginResponse(session);
+        stream.once('close', () => {
+          // A connection reset itself closes all outstanding streams.
+          if (!session.destroyed) complete();
+        });
+      }
       track(
         forwardH2(stream, headers).catch((err: unknown) => {
           // Reported as well as answered, because the guard below returns without writing anything
           // when the client has already gone -- and a failure nobody is left to receive is exactly
           // the one worth having in the run's failure list.
-          reportH2(stream.session?.socket, err, 'forward');
+          reportConnectionFailure(targetOf(stream.session?.socket), err, 'h2 forward');
           // Guarded for the same reason as the response path: by the time a failure surfaces the
           // client may be gone, and respond/end would then throw out of a rejection handler.
           if (stream.destroyed) return;
@@ -651,13 +676,21 @@ export function attachTlsIntercept(
     server.on('upgrade', onUpgrade);
     // The one that was worth telling apart: the client refused OUR certificate.
     server.on('tlsClientError', (err, socket) =>
-      reportH2(socket, err, 'handshake', 'client_handshake'),
+      reportConnectionFailure(targetOf(socket), err, 'TLS handshake', 'client_handshake'),
     );
-    server.on('sessionError', (err, session) => reportH2(session?.socket, err));
-    server.on('clientError', (err, socket) => reportH2(socket, err));
-    server.on('error', (err) => reportH2(undefined, err));
+    server.on('clientError', (err, socket) => {
+      if (!idleReset(socket, err))
+        reportConnectionFailure(targetOf(socket), err, 'client connection');
+      socket.destroy();
+    });
+    server.on('error', (err) => reportConnectionFailure(undefined, err, 'TLS server'));
     server.on('session', (session) => {
-      session.on('error', (err) => reportH2(session.socket, err));
+      // Node forwards this same error to server.sessionError. Listen once, retaining
+      // the target before teardown detaches the session socket.
+      const target = targetOf(session.socket);
+      session.on('error', (err) => {
+        if (!idleReset(session, err)) reportConnectionFailure(target, err, 'h2 session');
+      });
     });
 
     h2Servers.set(host, server);
@@ -671,17 +704,16 @@ export function attachTlsIntercept(
    * complaining -- "HTTP/2 keepalive ping timed out" -- with nothing on this side saying why, which
    * is the same blindness the HTTP/1.1 path avoids by reporting handshake failures.
    */
-  const reportH2 = (
-    socket: unknown,
+  const reportConnectionFailure = (
+    target: Target | undefined,
     reason: unknown,
-    what = 'session',
+    what: string,
     kind: InterceptFailureKind = 'session',
   ): void => {
-    const target = targetOf(socket);
     options.onFailure?.({
       host: target?.host ?? 'unknown',
       port: target?.port ?? 0,
-      reason: `h2 ${what}: ${String(reason)}`,
+      reason: `${what}: ${String(reason)}`,
       kind,
     });
   };

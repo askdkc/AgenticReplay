@@ -33,6 +33,7 @@ const zstdCompressSync = (zlib as typeof zlib & { zstdCompressSync?: (input: Buf
 import { decodeBody } from '../src/intercept.js';
 import {
   createProxy,
+  type InterceptFailure,
   type NetExchange,
   type ProxyHandle,
   type TunnelRecord,
@@ -61,6 +62,7 @@ interface ProxiedRequest {
   body?: string | Buffer;
   headers?: Record<string, string>;
   onFirstChunk?: (chunk: string) => void;
+  resetAfterResponse?: boolean;
 }
 
 interface ProxiedResponse {
@@ -197,7 +199,8 @@ async function through(opts: ProxiedRequest): Promise<ProxiedResponse> {
           }
         });
         response.on('end', () => {
-          secure.destroy();
+          if (opts.resetAfterResponse) socket.resetAndDestroy();
+          else secure.destroy();
           resolve({ status: response.statusCode ?? 0, body, peerIssuer });
         });
       },
@@ -230,7 +233,12 @@ async function startH2Origin(
     delayMs?: number;
     onStream?: (headers: IncomingHttpHeaders) => void;
     /** What to answer with, for a test that needs a body a dialect can read. */
-    answer?: () => { contentType: string; body: string | Buffer; encoding?: string };
+    answer?: (headers: IncomingHttpHeaders) => {
+      contentType: string;
+      body: string | Buffer;
+      encoding?: string;
+      hold?: boolean;
+    };
   } = {},
 ): Promise<{ port: number; hits: number; close: () => Promise<void> }> {
   const issued = ca.issue('127.0.0.1');
@@ -254,13 +262,14 @@ async function startH2Origin(
     stream.on('data', () => undefined);
     const answer = (): void => {
       if (stream.destroyed) return;
-      const chosen = opts.answer?.() ?? { contentType: 'text/plain', body: 'from-origin' };
+      const chosen = opts.answer?.(headers) ?? { contentType: 'text/plain', body: 'from-origin' };
       stream.respond({
         ':status': 200,
         'content-type': chosen.contentType,
         ...(chosen.encoding === undefined ? {} : { 'content-encoding': chosen.encoding }),
       });
-      stream.end(chosen.body);
+      if (chosen.hold) stream.write(chosen.body);
+      else stream.end(chosen.body);
     };
     stream.on('end', () => {
       if (opts.delayMs) setTimeout(answer, opts.delayMs);
@@ -288,6 +297,7 @@ async function h2Through(opts: {
   host: string;
   port: number;
   trust: string[];
+  onSocket?: (socket: Socket) => void;
 }): Promise<ClientHttp2Session> {
   const target = `${opts.host}:${opts.port}`;
   const tunnel = httpRequest({
@@ -316,6 +326,7 @@ async function h2Through(opts: {
   });
   await once(secure, 'secureConnect');
   const session = h2Connect(`https://${target}`, { createConnection: () => secure });
+  opts.onSocket?.(socket);
   session.on('error', () => undefined);
   await once(session, 'connect');
   return session;
@@ -389,6 +400,7 @@ describe('TLS interception', () => {
   let bank: Awaited<ReturnType<typeof startOrigin>>;
   let proxy: ProxyHandle | undefined;
   let netExchanges: NetExchange[];
+  let failures: InterceptFailure[];
   let tunnels: TunnelRecord[];
   let modelExchanges: RecordedExchange[];
   let release: (() => void) | undefined;
@@ -405,6 +417,7 @@ describe('TLS interception', () => {
     runCa = await RunCa.create({ runDir });
     originCa = await RunCa.create({ runDir: originDir });
     netExchanges = [];
+    failures = [];
     tunnels = [];
     modelExchanges = [];
     originSawAuth = undefined;
@@ -566,12 +579,31 @@ describe('TLS interception', () => {
         // The origins here are signed by a CA no machine trusts, exactly as a corporate
         // TLS-inspecting middlebox would be. Verification of the origin stays on either way.
         trustedOriginCerts: [originCa.certPem],
+        onFailure: (failure) => void failures.push(failure),
         onNetExchange: (e) => void netExchanges.push(e),
         onTunnel: (t) => void tunnels.push(t),
       },
     });
     return proxy;
   }
+
+  it('does not report an idle HTTP/1.1 keep-alive reset as an h2 failure', async () => {
+    const handle = await startProxy([`127.0.0.1:${model.port}`]);
+    await through({
+      proxyPort: handle.port,
+      host: '127.0.0.1',
+      port: model.port,
+      trust: [runCa.certPem],
+      path: '/v1/responses',
+      method: 'POST',
+      body: '{"input":"hi"}',
+      headers: { connection: 'keep-alive' },
+      resetAfterResponse: true,
+    });
+    await settle();
+    expect(modelExchanges).toHaveLength(1);
+    expect(failures).toEqual([]);
+  });
 
   it('delivers intercepted exchanges without retaining their completed bodies', async () => {
     const handle = await startProxy([`127.0.0.1:${model.port}`], false);
@@ -748,6 +780,65 @@ describe('TLS interception', () => {
       expect(exchange.responseDecodedFrom).toBe('gzip');
       expect(exchange.responseHeaders['content-encoding']).toBeUndefined();
     });
+
+    it.each([false, true])(
+      'handles a client TCP reset with an active h2 stream = %s',
+      async (active) => {
+        h2Origin = await startH2Origin(originCa, {
+          answer: (headers) =>
+            headers[':path'] === '/v1/responses?pending'
+              ? {
+                  contentType: 'text/event-stream',
+                  body: 'data: {"type":"response.created"}\n\n',
+                  hold: true,
+                }
+              : { contentType: 'application/json', body: '{"output":[]}' },
+        });
+        const handle = await startProxy([`127.0.0.1:${h2Origin.port}`]);
+        let client!: Socket;
+        const session = await h2Through({
+          proxyPort: handle.port,
+          host: '127.0.0.1',
+          port: h2Origin.port,
+          trust: [runCa.certPem],
+          onSocket: (socket) => {
+            client = socket;
+          },
+        });
+        const request = session.request({ ':method': 'POST', ':path': '/v1/responses' });
+        request.resume();
+        request.end('{"model":"test","input":"hi"}');
+        await once(request, 'close');
+        if (active) {
+          const next = session.request({ ':method': 'POST', ':path': '/v1/responses?pending' });
+          next.on('error', () => undefined);
+          next.end('{"model":"test","input":"hi","stream":true}');
+          await once(next, 'data');
+        }
+        client.resetAndDestroy();
+        await settle();
+        session.destroy();
+        expect(modelExchanges).toHaveLength(1);
+        expect(netExchanges[0]).toMatchObject({
+          modelDialect: 'openai-responses',
+          responseComplete: true,
+        });
+        if (active) {
+          expect(netExchanges[1]).toMatchObject({ responseComplete: false, status: 200 });
+          expect(netExchanges[1]?.modelDialect).toBeUndefined();
+          expect(failures).toEqual([
+            expect.objectContaining({
+              kind: 'session',
+              host: '127.0.0.1',
+              port: h2Origin.port,
+              reason: expect.stringContaining('ECONNRESET'),
+            }),
+          ]);
+        } else {
+          expect(failures).toEqual([]);
+        }
+      },
+    );
 
     it('marks an over-limit h2 response incomplete', async () => {
       h2Origin = await startH2Origin(originCa, {
