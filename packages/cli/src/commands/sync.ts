@@ -18,7 +18,7 @@ import {
   blobFileDigest,
   encodeBlob,
   eventLogLayout,
-  hashEventLog,
+  checkEventLog,
   readBlobFile,
   ensureRunsDir,
   resolveRunSelector,
@@ -1250,7 +1250,7 @@ async function verifyStaged(staging: string, runId: string): Promise<string | un
   const actual = await stagedEventRoot(staging, parsed).catch(() => undefined);
   if (actual === undefined) {
     throw new Error(
-      `${runId}: the arrived run names event files it does not contain. Nothing was replaced. ` +
+      `${runId}: the event files are missing or disagree with the manifest. Nothing was replaced. ` +
         'Pull it again; if it persists the copy on the gateway is damaged.',
     );
   }
@@ -1267,11 +1267,8 @@ async function verifyStaged(staging: string, runId: string): Promise<string | un
 /** The integrity root over every event file the arrived manifest describes. */
 async function stagedEventRoot(dir: string, manifest: unknown): Promise<string | undefined> {
   const layout = await eventLogLayout(dir, manifest as Manifest);
-  // A file the manifest names and the directory lacks makes the concatenation a prefix of the
-  // log, and a prefix can hash to something; returning undefined makes that a named failure
-  // rather than a digest that happens to differ.
-  if (layout.problems.length > 0 || layout.segments.length === 0) return undefined;
-  return hashEventLog(layout.segments.map((segment) => segment.path));
+  const { actual, problems } = await checkEventLog(layout);
+  return problems.length ? undefined : actual;
 }
 
 /** Every event, in order, with keys sorted deeply — so two serialisations of one run compare equal. */
@@ -1282,7 +1279,7 @@ async function canonicalEvents(dir: string): Promise<string | undefined> {
     .then((raw) => JSON.parse(raw) as unknown)
     .catch(() => undefined);
   const layout = await eventLogLayout(dir, manifest as Manifest | undefined).catch(() => undefined);
-  if (layout === undefined || layout.segments.length === 0) return undefined;
+  if (layout === undefined || layout.problems.length > 0) return undefined;
   const parts: string[] = [];
   for (const segment of layout.segments) {
     const raw = await readFile(segment.path, 'utf8').catch(() => undefined);

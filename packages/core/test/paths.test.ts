@@ -336,3 +336,29 @@ describe('ensureRunsDir', () => {
     }
   });
 });
+
+it('exact selectors agree with listing across colliding IDs, titles, and missing manifests', async () => {
+  for (let i = 0; i < 12; i++) {
+    const suffix = i.toString(16).padStart(6, '0');
+    await seedRun('run_' + suffix, '2026-01-01T00:00:00Z');
+    for (let j = 0; j < 2; j++) {
+      const dir = join(runsDir(cwd), `20261101000000-agent-title-${j}-${suffix}`);
+      await mkdir(dir);
+      if (i % 3 !== 0)
+        await writeFile(
+          join(dir, 'manifest.json'),
+          JSON.stringify({ created_at: new Date(1800000000000 + j).toISOString() }),
+        );
+    }
+  }
+  const runs = await listRuns(cwd);
+  expect(runs.length).toBe(36);
+  for (const run of runs) {
+    expect(await resolveRunSelector(cwd, run.runId)).toEqual(
+      runs.find((r) => r.runId === run.runId),
+    );
+    if (!run.dir.endsWith(run.runId))
+      expect(await resolveRunSelector(cwd, run.dir.slice(runsDir(cwd).length + 1))).toEqual(run);
+  }
+  expect(await resolveRunSelector(cwd, 'last')).toEqual(runs[0]);
+});

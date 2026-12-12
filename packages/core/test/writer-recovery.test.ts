@@ -1,11 +1,12 @@
 import { mkdtemp, readdir, realpath, readFile, rm, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { TraceReader } from '../src/reader.js';
 import { TraceWriter } from '../src/writer.js';
 
 it('rolls back a partial failed event write and retries close publication without a duplicate end', async () => {
-  const root = await realpath(await mkdtemp('/tmp/ar-writer-retry-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-writer-retry-')));
   const writer = await TraceWriter.create(root, {
     cwd: root,
     argv: [],
@@ -61,7 +62,7 @@ it('rolls back a partial failed event write and retries close publication withou
 });
 
 it('resumes creation after manifest publication but before the empty event file exists', async () => {
-  const root = await realpath(await mkdtemp('/tmp/ar-create-gap-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-create-gap-')));
   const init = {
     runId: 'run_123456abcdef',
     sessionStartedAt: new Date('2026-11-07T00:00:00Z'),
@@ -99,12 +100,13 @@ it('resumes creation after manifest publication but before the empty event file 
  * log that is genuinely torn.
  */
 async function stageRotation(): Promise<{
+  root: string;
   dir: string;
   writer: TraceWriter;
   first: string;
   second: string;
 }> {
-  const root = await realpath(await mkdtemp('/tmp/ar-rotate-recovery-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-rotate-recovery-')));
   const writer = await TraceWriter.create(root, {
     runId: 'run_abcdef123456',
     cwd: root,
@@ -123,6 +125,7 @@ async function stageRotation(): Promise<{
     .filter((name) => /^events(\.\d{6})?\.jsonl$/.test(name))
     .sort((a, b) => ((/(\d{6})/.exec(a)?.[1] ?? '1') > (/(\d{6})/.exec(b)?.[1] ?? '1') ? 1 : -1));
   return {
+    root,
     dir: writer.runDir,
     writer,
     first: names[0]!,
@@ -131,17 +134,19 @@ async function stageRotation(): Promise<{
 }
 
 it('reuses an empty next file left by a crash between creating it and writing to it', async () => {
-  const { dir, writer, second } = await stageRotation();
+  const { root, dir, writer } = await stageRotation();
   try {
     // Stage the crash: the segment after the live one exists and holds nothing.
-    const nextIndex = Number(/(\d{6})/.exec(second)?.[1] ?? '1') + 1;
+    const nextIndex = writer.eventPaths.length + 1;
     const target = join(dir, `events.${String(nextIndex).padStart(6, '0')}.jsonl`);
     await writeFile(target, '');
     const resumed = await TraceWriter.resume(dir, writer.runId);
+    await expect(resumed.close()).rejects.toThrow(/empty trailing segment/);
     const before = resumed.seq;
     const event = await resumed.append({ type: 'note', actor: 'agenticreplay', attrs: { x: 1 } });
     // The run continues at the next seq: nothing was written twice, and the empty file was reused
     // rather than treated as a second writer's.
+    expect(before).toBe(9);
     expect(event.seq).toBe(before);
     await resumed.append({ type: 'run.end', actor: 'agenticreplay' });
     await resumed.close(0);
@@ -151,12 +156,12 @@ it('reuses an empty next file left by a crash between creating it and writing to
     expect(reader.problems()).toEqual([]);
   } finally {
     await writer.suspend().catch(() => undefined);
-    await rm(dir.slice(0, dir.lastIndexOf('/runs/')), { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });
 
 it('refuses to append behind a torn line in a segment it did not write last', async () => {
-  const { dir, writer, first } = await stageRotation();
+  const { root, dir, writer, first } = await stageRotation();
   try {
     // A partial line in a file the run had already moved past is corruption, not a tolerated tail.
     const path = join(dir, first);
@@ -164,12 +169,12 @@ it('refuses to append behind a torn line in a segment it did not write last', as
     await writeFile(path, `${text}{"seq":`);
     await expect(TraceWriter.resume(dir, writer.runId)).rejects.toThrow(/partial recovery event/);
   } finally {
-    await rm(dir.slice(0, dir.lastIndexOf('/runs/')), { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });
 
 it('reports a segment a sealed run names and the directory lacks instead of reading it as complete', async () => {
-  const { dir, writer } = await stageRotation();
+  const { root, dir, writer } = await stageRotation();
   try {
     const resumed = await TraceWriter.resume(dir, writer.runId);
     await resumed.append({ type: 'run.end', actor: 'agenticreplay' });
@@ -188,12 +193,12 @@ it('reports a segment a sealed run names and the directory lacks instead of read
     expect(reader.problems().some((problem) => problem.reason.includes('missing'))).toBe(true);
     expect(await reader.verifyIntegrity().then((result) => result.ok)).toBe(false);
   } finally {
-    await rm(dir.slice(0, dir.lastIndexOf('/runs/')), { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 });
 
 it('seals readable JSONL after a partial result write in a new segment', async () => {
-  const root = await mkdtemp('/tmp/ar-tool-write-');
+  const root = await mkdtemp(join(tmpdir(), 'ar-tool-write-'));
   const writer = await TraceWriter.create(root, {
     cwd: root,
     argv: [],
@@ -249,6 +254,45 @@ it('seals readable JSONL after a partial result write in a new segment', async (
     ).toEqual(['run.start', 'tool.call', 'run.end']);
   } finally {
     spy.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['gap', 'empty', 'blank'] as const)(
+  'rejects a damaged intermediate segment (%s)',
+  async (mode) => {
+    const { root, dir, writer, second } = await stageRotation();
+    try {
+      const file = join(dir, second);
+      const original = await readFile(file);
+      if (mode === 'gap') await rm(file);
+      else await writeFile(file, mode === 'empty' ? '' : '\n');
+      // Preserve the original events and dense seq, isolating the layout defect.
+      const tail = (await readdir(dir))
+        .filter((n) => /^events\.\d+\.jsonl$/.test(n) && n > second)
+        .sort();
+      expect(tail.length).toBeGreaterThan(0);
+      const next = join(dir, tail[0]!);
+      await writeFile(next, Buffer.concat([original, await readFile(next)]));
+      await expect(TraceWriter.resume(dir, writer.runId)).rejects.toThrow(/segment/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('rejects a self-reference on recovery without changing the prefix', async () => {
+  const { root, dir, writer, second } = await stageRotation();
+  try {
+    const file = join(dir, second);
+    const lines = (await readFile(file, 'utf8')).split('\n');
+    const event = JSON.parse(lines[0]!);
+    lines[0] = JSON.stringify({ ...event, causes: [event.seq] });
+    const corrupted = lines.join('\n');
+    await writeFile(file, corrupted);
+    await expect(TraceWriter.resume(dir, writer.runId)).rejects.toThrow(/cause/);
+    expect(await readFile(file, 'utf8')).toBe(corrupted);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

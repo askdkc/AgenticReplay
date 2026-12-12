@@ -3,7 +3,7 @@ import { link, lstat, open, readFile, readdir, realpath, rm, unlink } from 'node
 import { join, resolve } from 'node:path';
 import { assertManifest } from '@agenticreplay/schema';
 import { encodeBlob, MAX_BLOB_BYTES, readBlobFile } from './blobs.js';
-import { eventLogLayout, hashEventLog } from './event-log.js';
+import { eventLogLayout, checkEventLog } from './event-log.js';
 
 export interface CompactResult {
   runDir: string;
@@ -52,15 +52,11 @@ export async function compactRun(
   if (!manifest.ended_at || !manifest.integrity?.events_sha256) {
     return { ...result, reason: 'run is not sealed' };
   }
-  // Every event file of the run, in `seq` order: the root this checks against covers the whole log,
-  // and hashing only the first file would reject every rotated run as tampered with.
   const layout = await eventLogLayout(runDir, manifest);
   if (layout.segments.length === 0) throw new Error('cannot compact a run without an event log');
   for (const segment of layout.segments) await ordinary(segment.path);
-  if (
-    (await hashEventLog(layout.segments.map((segment) => segment.path))) !==
-    manifest.integrity.events_sha256
-  )
+  const { actual, problems } = await checkEventLog(layout);
+  if (problems.length || actual !== manifest.integrity.events_sha256)
     throw new Error('cannot compact a run with invalid event integrity');
   const root = join(runDir, 'blobs');
   try {

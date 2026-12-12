@@ -303,32 +303,27 @@ function framesOnLine(line: string): Record<string, unknown>[] {
 export async function readShellFrames(framesPath: string): Promise<ShellFrame[]> {
   const raw = await readFile(framesPath, 'utf8').catch(() => '');
   const frames: ShellFrame[] = [];
-  // One line is one frame, except where a short write glued a fragment and a frame onto the same
-  // one. What comes back has parsed; everything below is unchanged, because recovery decides what
-  // to *look* at and never what is acceptable.
-  for (const parsed of raw.split('\n').flatMap((line) => framesOnLine(line))) {
-    const frame = parsed as unknown as ShellFrame;
-    if (typeof frame.name !== 'string' || !Array.isArray(frame.argv)) continue;
-    // Only when there is an instant to bound. A `startedAt` that is absent, or present and
-    // unparseable, is already handled: the consumer drops `occurredAt` for it and stamps the event
-    // with the drain's own clock, which is a degraded field rather than a failure — so rejecting
-    // the frame here would lose a command that ran. `Date.parse` is NaN for both, which is why one
-    // check covers them; requiring a *string* rejected the absent case, out of step with the MCP
-    // reader written in the same change and with the sentence above it.
-    const startedMs = Date.parse(frame.startedAt);
-    if (!Number.isNaN(startedMs)) {
-      // And the duration belongs inside the same branch, for the same reason: it is unsafe where
-      // it is *added* to that instant, and nowhere else. Outside it, the consumer only copies the
-      // duration into `attrs`, where an absent one omits a key. Checked unconditionally, it threw
-      // away precisely the frame the sentence above is about — the shim writes `startedAt` and
-      // `durationMs` adjacent and in that order, so a tear before the timestamp takes the duration
-      // too, and the command lost both its events to the check meant to save them.
-      if (!Number.isFinite(frame.durationMs)) continue;
-      const endedMs = startedMs + frame.durationMs;
-      if (startedMs < EARLIEST_TS_MS || startedMs > LATEST_TS_MS) continue;
-      if (endedMs < EARLIEST_TS_MS || endedMs > LATEST_TS_MS) continue;
+  for (const line of raw.split('\n')) {
+    for (const parsed of framesOnLine(line)) {
+      const frame = parsed as unknown as ShellFrame;
+      if (typeof frame.name !== 'string' || !Array.isArray(frame.argv)) continue;
+      // A torn frame may have lost both timing fields. Keep the command and let
+      // the drain stamp it. Date.parse otherwise coerces arrays and can throw on objects.
+      if (typeof frame.startedAt !== 'string') frame.startedAt = '';
+      const start = Date.parse(frame.startedAt);
+      if (!Number.isNaN(start)) {
+        if (!Number.isFinite(frame.durationMs)) continue;
+        const end = start + frame.durationMs;
+        if (
+          start < EARLIEST_TS_MS ||
+          start > LATEST_TS_MS ||
+          end < EARLIEST_TS_MS ||
+          end > LATEST_TS_MS
+        )
+          continue;
+      }
+      frames.push(frame);
     }
-    frames.push(frame);
   }
   return frames;
 }

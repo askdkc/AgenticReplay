@@ -294,16 +294,22 @@ ${text(28, 92, CREDIT_MADE_BY, { size: 10, mono: true, fill: '#6B7578' })}
 </svg>`;
   }
 
-  const at = new Map(nodes.map((n, i) => [n.seq, NODE_X0 + i * NODE_STEP]));
-  const yOf = (type: string): number => LANE_Y[laneOf(type) ?? 'model'];
+  const at = new Map<number, { x: number; y: number }>();
+  const bounds = new Map<number, { first: number; last: number }>();
+  for (const [i, node] of nodes.entries()) {
+    const x = NODE_X0 + i * NODE_STEP;
+    at.set(node.seq, { x, y: LANE_Y[laneOf(node.type) ?? 'model'] });
+    const band = bounds.get(node.turn);
+    if (band) band.last = x;
+    else bounds.set(node.turn, { first: x, last: x });
+  }
   const width = Math.max(WIDTH, NODE_X0 + (nodes.length - 1) * NODE_STEP + 48);
 
   const bands = scoped.turns
     .map((turn) => {
-      const inTurn = nodes.filter((n) => n.turn === turn);
-      const first = at.get(inTurn[0]?.seq ?? -1);
-      const last = at.get(inTurn[inTurn.length - 1]?.seq ?? -1);
-      if (first === undefined || last === undefined) return '';
+      const band = bounds.get(turn);
+      if (!band) return '';
+      const { first, last } = band;
       const x = first - 26;
       const w = last - first + 52;
       return (
@@ -320,11 +326,11 @@ ${text(28, 92, CREDIT_MADE_BY, { size: 10, mono: true, fill: '#6B7578' })}
 
   const edges = scoped.edges
     .map((e) => {
-      const x1 = at.get(e.from);
-      const x2 = at.get(e.to);
-      if (x1 === undefined || x2 === undefined) return '';
-      const y1 = yOf(nodes.find((n) => n.seq === e.from)?.type ?? '');
-      const y2 = yOf(nodes.find((n) => n.seq === e.to)?.type ?? '');
+      const from = at.get(e.from);
+      const to = at.get(e.to);
+      if (!from || !to) return '';
+      const { x: x1, y: y1 } = from;
+      const { x: x2, y: y2 } = to;
       const lit = meta.highlight.has(e.from) && meta.highlight.has(e.to);
       // Shorten both ends so the line meets the circle rather than running under it.
       const dx = x2 - x1;
@@ -338,8 +344,7 @@ ${text(28, 92, CREDIT_MADE_BY, { size: 10, mono: true, fill: '#6B7578' })}
 
   const drawn = nodes
     .map((node) => {
-      const x = at.get(node.seq) ?? 0;
-      const y = yOf(node.type);
+      const { x, y } = at.get(node.seq)!;
       const lit = meta.highlight.has(node.seq);
       return (
         `<circle class="n${lit ? ' on' : ''}" cx="${x}" cy="${y}" r="${NODE_R}" fill="${lit ? '#1C2427' : '#0E1214'}" stroke="${lit ? '#E8ECEC' : '#3A4448'}" stroke-width="${lit ? 2 : 1.4}"/>` +

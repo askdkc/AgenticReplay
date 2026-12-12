@@ -576,3 +576,37 @@ describe('paths printed inside a suggested command', () => {
     expect(cdCommand('/home/u/John [dev]/proj', 'linux')).toBe("cd '/home/u/John [dev]/proj'");
   });
 });
+
+// 476a94e, 6f3e623, eb85896, 1e19fc8. Neither destination may expose the
+// key, no matter where a formatting character splits it or when the TTY flushes.
+it('redacts every invisible split before structured delivery or deferred output', () => {
+  const key = 'sk-' + 'a'.repeat(22);
+  for (const ch of ['\u200b', '\u2800', '\u0300', '\u202e', '\x1b', '\u{e0100}']) {
+    for (let i = 1; i < key.length; i++) {
+      const split = key.slice(0, i) + ch + key.slice(i);
+      const lines: string[] = [];
+      const entries: LogEntry[] = [];
+      const out = new Output({
+        isTTY: true,
+        color: false,
+        write: (s) => void lines.push(s),
+        sink: (e) => void entries.push(e),
+      });
+      const release = out.deferTerminal();
+      out.info('test', { value: split });
+      out.table(['title'], [[split]]);
+      expect(entries[0]?.fields.value).toBe('<redacted>');
+      expect(lines).toEqual([]);
+      release();
+      release();
+      expect(lines).toEqual(['info test value=<redacted>\n', 'title\n', '<redacted>\n']);
+    }
+  }
+});
+
+it('prints large listings without spreading rows onto the JS stack', () => {
+  let lines = 0;
+  const out = new Output({ write: () => void lines++ });
+  out.table(['name'], Array(150000).fill(['ok']));
+  expect(lines).toBe(150001);
+});

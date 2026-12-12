@@ -158,3 +158,15 @@ it('omits empty annotations and still scrubs secrets in caller annotations', asy
   });
   expect(event.transformations?.[0]?.reason).toMatch(/^<secret:sk_api_key:[0-9a-f]{8}>$/);
 });
+
+// 333e352, 994cb1e. Count occurrences without growing the metadata with each secret.
+it('conserves distinct and repeated removals across inline and spilled payloads', async () => {
+  for (const count of [1, 2, 3, 17, 127, 256, 513]) {
+    const keys = Array.from({ length: count }, (_, i) => 'sk-' + String(i % 7).padStart(24, '0'));
+    const e = await writer.append({ type: 'net.request', actor: 'agent', payload: keys.join(' ') });
+    expect(e.redacted).toEqual([`event:${e.seq}:payload:sk_api_key`]);
+    expect(e.transformations?.filter((t) => t.kind === 'redaction')).toMatchObject([
+      { count, location: 'payload' },
+    ]);
+  }
+});

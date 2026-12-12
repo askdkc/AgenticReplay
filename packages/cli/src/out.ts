@@ -26,41 +26,7 @@ export function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, '');
 }
 
-/**
- * NOTHING THIS PROCESS DID NOT WRITE MAY DRIVE THE RENDERER.
- *
- * A table cell and a failure message are both printed verbatim, and both carry strings that came
- * from somewhere else: a run listing is the gateway's, an event detail is the trace's, a refusal
- * is whatever the host chose to say, and a trace can be one a colleague sent you. Measured against
- * `agenticreplay list --remote` answered by a hostile listing:
- *
- *   - a newline in a cell breaks one row into two, and the second is a FABRICATED RUN — in a
- *     listing whose entire purpose is to hand `agenticreplay pull` an id, an id the gateway never held;
- *   - a carriage return overwrites the row already on screen, so OUTCOME can read `exit 0` in the
- *     data and `exit 137` on the terminal;
- *   - `ESC [ 2 J` clears the screen, and `ESC ] 8` makes the text say one thing while the link
- *     underneath goes somewhere else;
- *   - U+202E and its family reorder everything after them to the end of the LINE, not the cell,
- *     so one field shuffles the columns beside it and a run key reads as a name it is not.
- *
- * None of that is a rendering fault — it is a value being executed instead of shown. So a control
- * character is printed as what it is. `\x0a` in a cell is ugly, and is meant to be: it shows up
- * only when something put a control character where a name belongs.
- */
-/**
- * C0 and C1, and the bidirectional controls.
- *
- * The first two ranges are the ones that move the cursor. The rest do something a terminal obeys
- * just as readily: U+202E and its family REORDER what follows them, and the effect does not stop
- * at the cell — it runs to the end of the line, so one field can visually shuffle the columns
- * after it and a run key can read as a name it is not.
- *
- * Deliberately NOT here: U+200D and U+200C, U+FE0F, and the tag characters. Those compose text
- * rather than reorder it — they are how a family emoji, a heart and a Scotland flag are spelled —
- * and a trace's event detail is allowed to contain any of them. A denylist that swept up every
- * invisible character would mangle legitimate content to defend against nothing: an invisible
- * character does not lie about the order of what is around it.
- */
+// Escape cursor and bidirectional controls. Leave legitimate joiners and emoji intact.
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 export function tame(text: string): string {
@@ -73,22 +39,7 @@ export function tame(text: string): string {
   });
 }
 
-/**
- * A PATH AS SOMETHING A PERSON CAN PASTE.
- *
- * Several hints hand the reader a command with a path in it — `rm -rf <run>`, `cd <dir>` — and
- * interpolated it bare. A path with a space in it then pastes as two arguments. Driven against a
- * sandbox with the directory layout a Linux user named John Smith would have, the scrub hint
- * `rm -rf /home/…/John Smith/proj/.agenticreplay/runs/run_x` deleted `/home/…/John` — someone else's
- * directory — without a word, and left the run it was meant to delete exactly where it was.
- *
- * Left bare when nothing in it means anything to a shell, so an ordinary path prints as before.
- * Otherwise POSIX gets single quotes, the one quoting in which nothing is special. Windows gets
- * double quotes, which cmd, PowerShell and Git Bash all accept for a path — a Windows path cannot
- * contain `"` — except when the path holds `$` or a backtick, which PowerShell expands inside
- * double quotes; then it gets PowerShell's literal single quotes, because PowerShell is what a
- * Windows terminal opens by default.
- */
+/** Quote a single path argument. PowerShell expands $ and backticks inside double quotes. */
 export function shellArg(value: string, platform: NodeJS.Platform = process.platform): string {
   const windows = platform === 'win32';
   const plain = windows ? /^[\p{L}\p{N}_@%+=:,.\/\\-]+$/u : /^[\p{L}\p{N}_@%+=:,.\/-]+$/u;
@@ -98,16 +49,7 @@ export function shellArg(value: string, platform: NodeJS.Platform = process.plat
   return `"${value}"`;
 }
 
-/**
- * A command that deletes a directory, in the shell a person on this platform is most likely typing
- * into. `rm -rf` is not a command there on Windows: PowerShell's `rm` is Remove-Item, which has
- * `-Recurse` and no `-rf`, and cmd has no `rm` at all.
- *
- * `-LiteralPath`, because quoting stops the SHELL from globbing and Remove-Item globs by itself:
- * its default `-Path` reads `[dev]` as a character class. In a sandbox holding `John [dev]\run_x`
- * and a neighbour `John d\run_x`, the hint without it deleted the neighbour and left the run it
- * named — the wrong-directory deletion this function exists to prevent, one layer further in.
- */
+/** PowerShell expands bracket patterns even in quoted paths unless given -LiteralPath. */
 export function removeDirCommand(
   dir: string,
   platform: NodeJS.Platform = process.platform,
@@ -117,14 +59,7 @@ export function removeDirCommand(
     : `rm -rf ${shellArg(dir, platform)}`;
 }
 
-/**
- * `cd` to a directory, as a line a person can paste.
- *
- * PowerShell's `cd` is Set-Location, whose `-Path` also reads `[` and `]` as a wildcard class: the
- * same sandbox took `cd "…\John [dev]"` to `John d`, and the replay hint follows that `cd` with
- * `--in-place`. `-LiteralPath` is PowerShell's alone — cmd and Git Bash reject it — so it is used
- * only for a path with a bracket in it, the one kind the three shells read differently.
- */
+/** Keep the portable spelling except where PowerShell would interpret a wildcard. */
 export function cdCommand(dir: string, platform: NodeJS.Platform = process.platform): string {
   const arg = shellArg(dir, platform);
   return platform === 'win32' && /[[\]]/.test(dir) ? `cd -LiteralPath ${arg}` : `cd ${arg}`;
@@ -293,17 +228,7 @@ export class Output {
 
   failure(f: Failure): void {
     this.error(f.event, {});
-    // Tamed but not redacted: a failure is a SENTENCE this code composed, and blanking all of it
-    // because one substring looked like a key would throw away the explanation. A cell is a value
-    // and can be replaced whole; a sentence cannot.
-    //
-    // `why` LINE BY LINE. A thrown message is often composed as several lines — a flag's options,
-    // the command to install, the order settings are read in — and `main` hands everything after
-    // the first as `why`. Taming it whole spelled those breaks as `\x0a`, so `export --card x.png`
-    // told people to run `npm i --no-save playwright-core pngjs gifenc\x0a  …then run this again`,
-    // which is not a command anyone can paste. What taming is for is unchanged: a carriage return,
-    // an escape sequence or a bidi control is still spelled out, inside each line. A string this
-    // process did not write is kept to one line where it comes in — see `refusal` in sync.ts.
+    // Preserve intentional breaks in the explanation. Tame each line separately.
     this.plain(`  ${tame(f.what)}`);
     if (f.why) this.plain(`  ${f.why.split(/\r?\n/).map(tame).join('\n')}`);
     if (f.next) this.plain(`  next: ${tame(f.next)}`);
@@ -311,20 +236,16 @@ export class Output {
 
   /** Aligned columns, no box drawing — a table people can pipe into awk. */
   table(headers: string[], rows: string[][]): void {
-    // BEFORE THE WIDTHS, because a cell is as wide as what is printed, and what is printed is the
-    // tamed form. A cell is a value, so a secret shape replaces the whole of it, exactly as
-    // `info key=value` has always done — §7 is about output, not about which door it left by.
-    // RAW FIRST, then tame — the order `formatValue` has always used. Taming before judging put a
-    // hex digit where a control character had been, and every pattern is anchored with `\b`: an
-    // ESC, tab or newline immediately before a key-shaped token therefore removed the boundary
-    // the anchor needs, and the cell printed in full. The taming let through exactly the input it
-    // exists for. `looksSecret` now also judges the control-stripped form, which is what closes
-    // the same trick played one character later, inside the token.
+    // Redact before escaping controls, then measure only what will be printed.
     const clean = (c: string): string => (looksSecret(c) ? '<redacted>' : tame(c));
     const heads = headers.map(clean);
-    const cells = rows.map((r) => heads.map((_, i) => clean(r[i] ?? '')));
-    const widths = heads.map((h, i) =>
-      Math.max(h.length, ...cells.map((r) => (r[i] ?? '').length)),
+    const widths = heads.map((h) => h.length);
+    const cells = rows.map((row) =>
+      heads.map((_, i) => {
+        const value = clean(row[i] ?? '');
+        widths[i] = Math.max(widths[i]!, value.length);
+        return value;
+      }),
     );
     const render = (row: string[]): string =>
       row
@@ -344,10 +265,10 @@ export class Output {
     const structured: Record<string, Scalar> = {};
     for (const [k, v] of Object.entries(fields)) {
       if (v === undefined || v === null) continue;
-      // Redacted once, for both destinations. A secret must not reach a JSON consumer merely
-      // because it left by a different door than the terminal.
-      structured[k] = redactValue(k, v);
-      parts.push(`${k}=${formatValue(k, v)}`);
+      const value = SECRET_KEYS.test(k) || looksSecret(String(v)) ? '<redacted>' : v;
+      structured[k] = value;
+      const text = String(value);
+      parts.push(`${k}=${/[\s"]/.test(text) ? JSON.stringify(text) : text}`);
     }
     this.#sink?.({ level: level as LogEntry['level'], event, fields: structured });
     const body = parts.join(' ');
@@ -357,37 +278,8 @@ export class Output {
   }
 }
 
-/**
- * By shape alone — what a table cell can be judged on, having no key to be named by.
- *
- * JUDGED ON WHAT A READER COULD REASSEMBLE, not only on the bytes as they arrived. Every pattern
- * is anchored and its character class stops at the first character outside it, so a key with
- * anything the class does not contain placed inside it matched nothing — while every character
- * of the key still reached the reader, in order.
- *
- * That was fixed three times before this, each time for the case found and not the class:
- * control characters in front of a token, then inside one, then format characters and combining
- * marks — after which review found the Hangul fillers and U+2800 still getting through, and the
- * same hole in the write-path redactor, which had never been looked at. The set now lives in one
- * place, `withoutInvisible` in core, with its edges written down there; this renderer, the
- * redactor and the adapters' nets all judge by it.
- */
+// Match both the original and what remains visible after formatting controls.
 function looksSecret(raw: string): boolean {
   const stripped = withoutInvisible(raw.replace(CONTROL_RE, ''));
-  return SECRET_PATTERNS.some((re) => re.test(raw) || re.test(stripped));
-}
-
-function isSecret(key: string, raw: string): boolean {
-  return SECRET_KEYS.test(key) || looksSecret(raw);
-}
-
-/** The value as data — the number or boolean kept as itself, anything secret replaced. */
-function redactValue(key: string, value: Scalar): Scalar {
-  return isSecret(key, String(value)) ? '<redacted>' : (value ?? null);
-}
-
-function formatValue(key: string, value: Scalar): string {
-  const raw = String(value);
-  const text = isSecret(key, raw) ? '<redacted>' : raw;
-  return /[\s"]/.test(text) ? JSON.stringify(text) : text;
+  return SECRET_PATTERNS.some((re) => re.test(raw) || (raw !== stripped && re.test(stripped)));
 }

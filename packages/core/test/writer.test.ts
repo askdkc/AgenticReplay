@@ -1159,3 +1159,130 @@ it('records an incomplete capture when the unresolved diagnostic exceeds its res
   expect(manifest.capture?.issues).toContain('diagnostic_storage_limit');
   expect((await lines(writer)).at(-1)?.type).toBe('run.end');
 });
+
+// 335e458, a4b5272. Compare the serialized file with the transition model,
+// including calls issued before the first promise has settled.
+it('serializes every three-event bracket history, including rejected writes', async () => {
+  const kinds = ['run.start', 'note', 'run.end'] as const;
+  for (const a of kinds)
+    for (const b of kinds)
+      for (const c of kinds) {
+        const w = await TraceWriter.create(runs, INIT);
+        const history = [a, b, c];
+        const accepted: string[] = [];
+        const expected = history.map((type) => {
+          const ok =
+            !accepted.includes('run.end') &&
+            (type === 'run.start'
+              ? accepted.length === 0
+              : type === 'note' || accepted[0] === 'run.start');
+          if (ok) accepted.push(type);
+          return ok ? 'fulfilled' : 'rejected';
+        });
+        const results = await Promise.allSettled(
+          history.map((type) => w.append({ type, actor: 'agenticreplay' })),
+        );
+        await w.close();
+        expect(
+          results.map((r) => r.status),
+          history.join(','),
+        ).toEqual(expected);
+        expect((await lines(w)).map((e) => [e.seq, e.type])).toEqual(
+          accepted.map((type, i) => [i, type]),
+        );
+      }
+});
+
+it('publishes one manifest to concurrent closers and refuses later appends', async () => {
+  const w = await TraceWriter.create(runs, INIT);
+  const pending = w.append({ type: 'note', actor: 'agenticreplay' });
+  const first = w.close(0);
+  const second = w.close(1);
+  const late = w.append({ type: 'note', actor: 'agenticreplay' });
+  const results = await Promise.allSettled([pending, first, second, late]);
+  expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'rejected']);
+  expect(await second).toEqual(await first);
+  expect((await first).counts?.events).toBe(1);
+});
+
+it('rejects self and forward causes without consuming a sequence number', async () => {
+  const w = await TraceWriter.create(runs, INIT);
+  try {
+    for (let seq = 0; seq < 10; seq++) {
+      for (const cause of [-1, 0.5, NaN, Infinity, seq, seq + 1, seq + 100])
+        await expect(w.append({ type: 'note', actor: 'agent', causes: [cause] })).rejects.toThrow(
+          /cause/,
+        );
+      expect(
+        (await w.append({ type: 'note', actor: 'agent', causes: seq ? [seq - 1] : [] })).seq,
+      ).toBe(seq);
+    }
+  } finally {
+    await w.close();
+  }
+});
+
+it('reconstructs every segment extent across suspension at any event boundary', async () => {
+  for (const eventBytes of [320, 512, 1024])
+    for (let pause = 0; pause < 8; pause++) {
+      const limits = { eventBytes, runEventBytes: 65536 };
+      let w = await TraceWriter.create(await realpath(root), { ...INIT, storageLimits: limits });
+      for (let i = 0; i < 8; i++) {
+        if (i === pause) {
+          await w.suspend();
+          w = await TraceWriter.resume(w.runDir, w.runId, undefined, limits);
+        }
+        await w.append({
+          type: i === 0 ? 'run.start' : i === 7 ? 'run.end' : 'note',
+          actor: 'agenticreplay',
+          attrs: { value: 'あ'.repeat(i + 1) },
+        });
+      }
+      const m = await w.close();
+      const reader = await TraceReader.open(w.runDir);
+      expect((await reader.verifyIntegrity()).state).toBe('verified');
+      const parts = await Promise.all(w.eventPaths.map((path) => readFile(path)));
+      expect(m.integrity?.events_sha256).toBe(
+        createHash('sha256').update(Buffer.concat(parts)).digest('hex'),
+      );
+      let seq = 0;
+      for (const [i, bytes] of parts.entries()) {
+        const lines = bytes.toString().trimEnd().split('\n');
+        const first = seq;
+        for (const line of lines) expect(JSON.parse(line).seq).toBe(seq++);
+        if (parts.length > 1)
+          expect(m.integrity?.segments?.[i]).toEqual({
+            name: basename(w.eventPaths[i]!),
+            first_seq: first,
+            last_seq: seq - 1,
+            bytes: bytes.length,
+            sha256: createHash('sha256').update(bytes).digest('hex'),
+          });
+      }
+      expect(seq).toBe(8);
+    }
+});
+
+it('the first shutdown operation owns every pending append', async () => {
+  for (const first of ['suspend', 'close'] as const) {
+    const writer = await TraceWriter.create(runs, INIT);
+    const accepted = writer.append({ type: 'run.start', actor: 'agenticreplay' });
+    const shutdown = writer[first]();
+    const second = writer.suspend();
+    const published = writer.close();
+    const late = writer.append({ type: 'note', actor: 'agenticreplay' });
+    const results = await Promise.allSettled([accepted, shutdown, second, published, late]);
+    expect(results.map((r) => r.status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+      'fulfilled',
+      first === 'close' ? 'fulfilled' : 'rejected',
+      'rejected',
+    ]);
+    const reader = await TraceReader.open(writer.runDir);
+    expect((await reader.events()).map((e) => e.type)).toEqual(['run.start']);
+    expect((await reader.verifyIntegrity()).state).toBe(
+      first === 'close' ? 'verified' : 'unsealed',
+    );
+  }
+});

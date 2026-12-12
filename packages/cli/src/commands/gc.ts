@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, rm, rmdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -87,27 +88,36 @@ export async function gcCommand(
 
   // `facts` is newest first, so --keep is simply the first n entries.
   const cutoff = olderThanMs === undefined ? undefined : Date.now() - olderThanMs;
-  const doomed = new Set<string>();
-  facts.forEach((run, index) => {
-    if (cutoff === undefined && keep === undefined) return;
-    // Both flags are constraints, not alternatives: --keep is a floor under --older-than.
-    if (cutoff !== undefined && run.createdMs >= cutoff) return;
-    if (keep !== undefined && index < keep) return;
-    doomed.add(run.runId);
-  });
+  // Retention applies to directories. A legacy copy can share the newest run's ID.
+  const doomed = new Set<RunFacts>();
+  const candidates = new Map<string, RunFacts[]>();
+  const survivors: RunFacts[] = [];
+  for (const [index, run] of facts.entries()) {
+    if (
+      (keep === undefined && cutoff === undefined) ||
+      index < (keep ?? 0) ||
+      (cutoff !== undefined && run.createdMs >= cutoff)
+    ) {
+      survivors.push(run);
+      continue;
+    }
+    doomed.add(run);
+    const copies = candidates.get(run.runId);
+    if (copies) copies.push(run);
+    else candidates.set(run.runId, [run]);
+  }
 
-  // Forking is the point of this tool, and a fork's provenance is a pointer to a run that must
-  // still be there. Rescuing a parent can expose a grandparent, so this runs to a fixed point.
+  // Visit a surviving child's parents once, including every copy of an ambiguous ID.
   const rescued = new Map<string, string>();
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const run of facts) {
-      if (doomed.has(run.runId)) continue;
-      const parent = run.parentRun;
-      if (parent !== undefined && doomed.delete(parent)) {
-        rescued.set(parent, run.runId);
-        changed = true;
-      }
+  for (const child of survivors) {
+    if (!child.parentRun) continue;
+    const parents = candidates.get(child.parentRun);
+    if (!parents) continue;
+    candidates.delete(child.parentRun);
+    rescued.set(child.parentRun, child.runId);
+    for (const parent of parents) {
+      doomed.delete(parent);
+      survivors.push(parent);
     }
   }
 
@@ -119,7 +129,7 @@ export async function gcCommand(
       run.runId,
       run.createdAt,
       formatBytes(run.bytes),
-      doomed.has(run.runId)
+      doomed.has(run)
         ? 'remove'
         : rescued.has(run.runId)
           ? `keep — parent of ${rescued.get(run.runId)}`
@@ -136,14 +146,14 @@ export async function gcCommand(
   let bytesReclaimed = 0;
 
   for (const run of facts) {
-    if (!doomed.has(run.runId)) continue;
+    if (!doomed.has(run)) continue;
     runsRemoved += 1;
     bytesReclaimed += run.bytes;
     if (!dryRun) await rm(run.dir, { recursive: true, force: true });
   }
 
   for (const run of facts) {
-    if (doomed.has(run.runId)) continue;
+    if (doomed.has(run)) continue;
     if (run.skippedReason !== undefined) {
       out.warn('gc.blobs_skipped', { run: run.runId, why: run.skippedReason });
       continue;
@@ -219,34 +229,24 @@ async function inspectRun(runId: string, dir: string, createdAt: string): Promis
   };
   if (Number.isNaN(facts.createdMs)) facts.createdMs = 0;
 
-  let sealed = false;
-  try {
-    const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as {
-      parent_run?: unknown;
-      ended_at?: unknown;
-    };
-    if (typeof manifest.parent_run === 'string') facts.parentRun = manifest.parent_run;
-    sealed = typeof manifest.ended_at === 'string';
-  } catch {
-    // A run whose manifest is unreadable is still a directory with a size; it just cannot be
-    // proven finished, so the guards below leave its blobs alone.
-  }
-
   const referenced = new Set<string>();
   let readable = false;
+  let sealed = false;
   try {
-    // Every event file of the run: a blob referenced only from a later segment would otherwise be
-    // collected as an orphan, which is the one mistake this command cannot take back.
-    const manifestForLayout = await readFile(join(dir, 'manifest.json'), 'utf8')
-      .then((raw) => JSON.parse(raw) as Manifest)
-      .catch(() => undefined);
-    const layout = await eventLogLayout(dir, manifestForLayout);
-    if (layout.segments.length === 0) throw new Error('no event log');
+    const manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8')) as Manifest;
+    if (typeof manifest.parent_run === 'string') facts.parentRun = manifest.parent_run;
+    sealed = typeof manifest.ended_at === 'string';
+    const layout = await eventLogLayout(dir, manifest);
+    // Hash the very bytes scanned for references. A missing or truncated segment
+    // can otherwise make a surviving payload look like an orphan.
+    const hash = createHash('sha256');
     for (const segment of layout.segments) {
+      const input = createReadStream(segment.path);
       const lines = createInterface({
-        input: createReadStream(segment.path),
+        input,
         crlfDelay: Number.POSITIVE_INFINITY,
       });
+      input.on('data', (chunk) => hash.update(chunk));
       try {
         for await (const line of lines) {
           // Match digests in the raw line rather than walking parsed payloads: a blob referenced
@@ -260,7 +260,8 @@ async function inspectRun(runId: string, dir: string, createdAt: string): Promis
         lines.close();
       }
     }
-    readable = true;
+    readable =
+      layout.problems.length === 0 && hash.digest('hex') === manifest.integrity?.events_sha256;
   } catch {
     readable = false;
   }
@@ -270,7 +271,7 @@ async function inspectRun(runId: string, dir: string, createdAt: string): Promis
     return facts;
   }
   if (!readable) {
-    facts.skippedReason = 'the event log is unreadable, so every blob would look unreferenced';
+    facts.skippedReason = 'the event log is unreadable or its integrity could not be verified';
     return facts;
   }
 

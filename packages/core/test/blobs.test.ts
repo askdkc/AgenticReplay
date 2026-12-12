@@ -262,3 +262,31 @@ describe('compressed storage', () => {
     await expect(store.get(ref)).rejects.not.toThrow(/not found/);
   });
 });
+
+// a02ff33, 6d5621b. Vary the shared prefix/suffix and both sides of the compression boundary.
+it('recovers exactly the committed bytes after rollback, deduplication and reopen', async () => {
+  const base = Buffer.alloc(8192);
+  let state = 1;
+  for (let i = 0; i < base.length; i++)
+    base[i] = (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 24;
+  const first = store.prepare(base, undefined, true);
+  await first.publish();
+  const seen = new Set([first.ref.$blob]);
+  for (const n of [0, 1, 4095, 4096, 4097, 8191, 8192]) {
+    const data = Buffer.concat([base.subarray(0, n), Buffer.from('日本語'), base.subarray(n)]);
+    const next = store.prepare(data, undefined, true);
+    await expect(
+      next.publish(async () => {
+        throw new Error('rollback');
+      }),
+    ).rejects.toThrow('rollback');
+    expect(await store.has(next.ref)).toBe(false);
+    await next.publish();
+    seen.add(next.ref.$blob);
+    const reopened = new BlobStore(store.dir);
+    expect(Buffer.from(await reopened.get(next.ref)).equals(data)).toBe(true);
+    expect((await reopened.put(data)).$blob).toBe(next.ref.$blob);
+    expect(await reopened.count()).toBe(seen.size);
+  }
+  expect((await allFiles(store.dir)).some((name) => name.endsWith('.delta'))).toBe(true);
+});

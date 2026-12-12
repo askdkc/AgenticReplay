@@ -313,3 +313,31 @@ describe('the positional counts against the source they mirror', () => {
     expect(wrong).toEqual([]);
   });
 });
+
+// 9d9d3fa, 9c14784, e67e0e5, a8bd015, bf97bea, eb85896
+it('keeps argument and flag ownership identical with and without JSON output', () => {
+  for (const mode of [[], ['--json']]) {
+    for (const [command, count] of Object.entries(POSITIONAL_COUNTS)) {
+      const args = Array(count).fill('run_abc123');
+      expect(() => assertNoStrayPositionals(parseArgs([command, ...args, ...mode]))).not.toThrow();
+      expect(() =>
+        assertNoStrayPositionals(parseArgs([command, ...args, 'extra', ...mode])),
+      ).toThrow();
+      expect(() => assertKnownFlags(parseArgs([command, '--unknown-option', ...mode]))).toThrow();
+    }
+    for (const flag of ['source', 'limit', 'gateway'])
+      expect(() => assertKnownFlags(parseArgs(['list', '--' + flag, '1', ...mode]))).toThrow(
+        /remote/,
+      );
+    for (const [command, flag] of [
+      ['push', 'fs'],
+      ['export', 'graph-card'],
+      ['export', 'card'],
+    ] as const)
+      expect(() =>
+        assertKnownFlags(
+          parseArgs([command, '--' + flag, ...(command === 'export' ? ['file.svg'] : []), ...mode]),
+        ),
+      ).not.toThrow();
+  }
+});

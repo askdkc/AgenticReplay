@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, lstat, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Manifest, TraceSegment } from '@agenticreplay/schema';
 import { EVENT_LOG_FILE, eventSegmentFileName, eventSegmentIndex } from '@agenticreplay/schema';
@@ -59,23 +59,11 @@ async function discovered(runDir: string): Promise<{ name: string; index: number
     if (index === undefined) continue;
     // A segment is a regular file this user owns like every other file in the run; a symlink here
     // would let one run read another's or any path at all.
-    const info = await stat(join(runDir, entry.name)).catch(() => undefined);
+    const info = await lstat(join(runDir, entry.name)).catch(() => undefined);
     if (!info?.isFile()) continue;
     found.push({ name: entry.name, index });
   }
   return found.sort((a, b) => a.index - b.index);
-}
-
-function fromRecorded(segment: TraceSegment): EventSegment {
-  return {
-    name: segment.name,
-    path: '',
-    index: eventSegmentIndex(segment.name) ?? 0,
-    firstSeq: segment.first_seq,
-    lastSeq: segment.last_seq,
-    bytes: segment.bytes,
-    sha256: segment.sha256,
-  };
 }
 
 /**
@@ -92,21 +80,37 @@ export async function eventLogLayout(runDir: string, manifest?: Manifest): Promi
 
   if (recorded.length > 0) {
     const segments: EventSegment[] = [];
-    for (const segment of recorded) {
+    let nextSeq = 0;
+    for (const [i, segment] of recorded.entries()) {
+      if (
+        eventSegmentIndex(segment.name) !== i + 1 ||
+        segment.first_seq !== nextSeq ||
+        segment.last_seq < segment.first_seq
+      )
+        problems.push(`invalid segment order or range at ${segment.name}`);
+      nextSeq = segment.last_seq + 1;
       const found = byName.get(segment.name);
       if (!found) {
         problems.push(`${segment.name} is missing`);
         continue;
       }
-      segments.push({ ...fromRecorded(segment), path: join(runDir, found.name) });
+      byName.delete(found.name);
+      segments.push({
+        ...found,
+        path: join(runDir, found.name),
+        firstSeq: segment.first_seq,
+        lastSeq: segment.last_seq,
+        bytes: segment.bytes,
+        sha256: segment.sha256,
+      });
     }
+    if (manifest?.counts && nextSeq !== manifest.counts.events)
+      problems.push('segment ranges disagree with event count');
     // An unlisted event file after a sealed set is either a recorder that rotated after sealing
     // (impossible: sealing is the last write) or a file put there afterwards. Either way the
     // manifest's account of the run is no longer the whole of it.
-    const listed = new Set(recorded.map((segment) => segment.name));
-    for (const entry of present) {
-      if (!listed.has(entry.name)) problems.push(`${entry.name} is not recorded in the manifest`);
-    }
+    for (const name of byName.keys()) problems.push(`${name} is not recorded in the manifest`);
+    if (problems.length) segments.sort((a, b) => a.index - b.index);
     return { segments, problems, recorded };
   }
 
@@ -114,6 +118,8 @@ export async function eventLogLayout(runDir: string, manifest?: Manifest): Promi
     problems.push(`${join(runDir, EVENT_LOG_FILE)} is missing`);
     return { segments: [], problems, recorded };
   }
+  if (manifest?.integrity && present.length > 1)
+    problems.push('sealed run has unlisted event segments');
   for (const [position, entry] of present.entries()) {
     const expected = position + 1;
     if (entry.index !== expected) {
@@ -142,20 +148,52 @@ export async function eventLogPaths(runDir: string, manifest?: Manifest): Promis
   return segments.map((segment) => segment.path);
 }
 
-/**
- * The integrity root of an event log: SHA-256 over the segments' bytes in `seq` order.
- *
- * One file hashes to exactly what it always did, so a run that never rotated keeps the digest it
- * was sealed with. Concatenating rather than hashing a list is deliberate — the digest answers
- * "is this the log the run wrote", and a reader that can only see `events.jsonl` must fail the
- * check on a rotated run rather than pass it over a prefix.
- */
-export async function hashEventLog(paths: readonly string[]): Promise<string> {
-  const hash = createHash('sha256');
-  for (const path of paths) {
-    for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+/** Hash the concatenation and, when requested, its parts in one streaming pass. */
+export async function hashEventLog(
+  paths: readonly string[],
+  onPart?: (i: number, bytes: number, sha256: string, lines: number) => void,
+): Promise<string> {
+  const root = createHash('sha256');
+  for (const [i, path] of paths.entries()) {
+    const part = onPart ? createHash('sha256') : undefined;
+    let bytes = 0,
+      lines = 0;
+    let terminated = true;
+    for await (const chunk of createReadStream(path)) {
+      root.update(chunk);
+      if (part) {
+        part.update(chunk);
+        bytes += chunk.length;
+        for (let at = chunk.indexOf(10); at !== -1; at = chunk.indexOf(10, at + 1)) lines++;
+        terminated = chunk[chunk.length - 1] === 10;
+      }
+    }
+    if (part && onPart) onPart(i, bytes, part.digest('hex'), lines + Number(!terminated));
   }
-  return hash.digest('hex');
+  return root.digest('hex');
+}
+
+/** Compare segment identities as well as the root. Moving a boundary leaves the root unchanged. */
+export async function checkEventLog(layout: EventLogLayout) {
+  const problems = [...layout.problems];
+  const files = layout.segments.map((s) => s.path);
+  const actual = await hashEventLog(
+    files,
+    layout.recorded.length
+      ? (i, bytes, hash, lines) => {
+          const s = layout.segments[i]!;
+          if (
+            s.firstSeq === undefined ||
+            s.lastSeq === undefined ||
+            s.lastSeq - s.firstSeq + 1 !== lines
+          )
+            problems.push(`${s.name} does not match its recorded event range`);
+          if (s.bytes !== bytes || s.sha256 !== hash)
+            problems.push(`${s.name} does not match its recorded size or digest`);
+        }
+      : undefined,
+  );
+  return { actual, files, problems };
 }
 
 /** The integrity root of a run directory, whatever its log is split into. */

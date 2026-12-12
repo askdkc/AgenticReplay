@@ -269,3 +269,48 @@ describe('verifyIntegrity', () => {
     await w.close();
   });
 });
+
+it('skips each non-event JSON value and keeps both neighbors', async () => {
+  const invalid = [null, false, true, 1, [], {}, 'x', { type: 'note' }, { type: 'new' }];
+  const body = invalid
+    .flatMap((x, seq) => [line({ seq }), JSON.stringify(x)])
+    .concat(line({ seq: invalid.length }));
+  const reader = await TraceReader.open(await seedRun('run_abc123', body.join('\n')));
+  expect((await reader.events()).map((e) => e.seq)).toEqual(
+    Array.from({ length: invalid.length + 1 }, (_, i) => i),
+  );
+  expect(reader.problems().map((p) => p.line)).toEqual(invalid.map((_, i) => 2 * i + 2));
+});
+
+// 7cd8c7a. Even a matching concatenated digest cannot excuse the wrong file set.
+it('rejects changed segment boundaries, metadata and unexpected files', async () => {
+  const w = await TraceWriter.create(runs, {
+    ...INIT,
+    storageLimits: { eventBytes: 900, runEventBytes: 65536 },
+  });
+  for (let i = 0; i < 10; i++)
+    await w.append({ type: 'note', actor: 'agenticreplay', attrs: { text: 'a'.repeat(100) } });
+  const manifest = await w.close();
+  const segments = manifest.integrity!.segments!;
+  expect(segments.length).toBeGreaterThan(1);
+  const manifestPath = join(w.runDir, 'manifest.json');
+  for (const field of ['bytes', 'sha256', 'first_seq', 'last_seq', 'name', 'shift'] as const) {
+    const changed = structuredClone(manifest);
+    const entry = changed.integrity!.segments![0]!;
+    if (field === 'sha256') entry.sha256 = '0'.repeat(64);
+    else if (field === 'name') entry.name = segments[1]!.name;
+    else if (field === 'shift') {
+      expect(segments[1]!.last_seq).toBeGreaterThan(segments[1]!.first_seq);
+      entry.last_seq++;
+      changed.integrity!.segments![1]!.first_seq++;
+    } else entry[field]++;
+    await writeFile(manifestPath, JSON.stringify(changed));
+    const reader = await TraceReader.open(w.runDir);
+    expect((await reader.verifyIntegrity()).state, field).toBe('mismatch');
+  }
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await writeFile(join(w.runDir, 'events.999999.jsonl'), '');
+  const reader = await TraceReader.open(w.runDir);
+  expect((await reader.verifyIntegrity()).state).toBe('mismatch');
+  expect(reader.problems().length).toBeGreaterThan(0);
+});

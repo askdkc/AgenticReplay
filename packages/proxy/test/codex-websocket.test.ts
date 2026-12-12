@@ -432,3 +432,37 @@ it('emits pending cumulative counts every 60 seconds and clears each connection 
     vi.useRealTimers();
   }
 });
+
+// f3b5e9b. An uncorrelated frame is a one-way transition on this connection.
+it('preserves the loss boundary and releases reservations after any short frame history', async () => {
+  for (let code = 0; code < 4 ** 3; code++) {
+    const { capture, observations, held } = fixture();
+    capture.request(Buffer.from('{'), false);
+    for (let i = 0; i < 3; i++) {
+      switch (Math.floor(code / 4 ** i) % 4) {
+        case 0:
+          capture.request(create(), false);
+          break;
+        case 1:
+          capture.response(terminal(String(i)), false);
+          break;
+        case 2:
+          capture.response(encode({ type: 'codex.rate_limits' }), false);
+          break;
+        case 3:
+          capture.request(encode({ type: 'response.cancel' }), false);
+          break;
+      }
+    }
+    capture.close();
+    await capture.drained;
+    const lost = observations.find((o) => o.lostAt !== undefined)!;
+    expect(lost).toBeDefined();
+    for (const o of observations.filter((o) => o.sequence >= lost.sequence))
+      expect([o.state, o.lostAt], String(code)).toEqual([
+        o.kind === 'close' ? 'closed' : 'lost',
+        lost.sequence,
+      ]);
+    expect(held()).toBe(0);
+  }
+});

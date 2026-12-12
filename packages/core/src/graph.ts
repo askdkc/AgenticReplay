@@ -36,19 +36,15 @@ export function causalChain(events: TraceEvent[], seq: number): TraceEvent[] {
   if (!start) throw new Error(`no event with seq ${seq} in this trace`);
 
   const seen = new Set<number>([seq]);
-  const queue = [start];
-  const chain: TraceEvent[] = [];
-  while (queue.length > 0) {
-    const event = queue.shift();
-    if (!event) break;
-    chain.push(event);
+  const chain = [start];
+  for (const event of chain) {
     for (const cause of event.causes ?? []) {
       // A cycle is malformed, and an ancestor may be missing because the reader skipped an
       // unknown event type. Neither may stop the walk.
       if (seen.has(cause)) continue;
       seen.add(cause);
       const parent = index.get(cause);
-      if (parent) queue.push(parent);
+      if (parent) chain.push(parent);
     }
   }
   return chain.sort((a, b) => a.seq - b.seq);
@@ -99,17 +95,6 @@ const RECORDED_RULES: Record<string, string> = {
 const ARGV_RULE = 'argv matches tool input, same or previous turn';
 const PATH_RULE = 'changed path appears in tool input, same or previous turn';
 
-/**
- * How many turns back an effect may reach for the call that caused it.
- *
- * One, not zero. A snapshot is taken when the turn's exchange is persisted, which races the agent
- * actually running the tool — an end-to-end recording produced the edit in the turn's own snapshot
- * on one run and in the next turn's on another. A same-turn rule therefore made the graph differ
- * between two identical runs. Not more than one either: an effect two turns later would have been
- * reported by the snapshot in between.
- */
-const TURN_REACH = 1;
-
 /** The longest string in an argv array — in practice the command, not the shell that ran it. */
 function commandOf(argv: unknown): string {
   if (!Array.isArray(argv)) return '';
@@ -130,56 +115,33 @@ function inputText(call: TraceEvent): string {
   }
 }
 
-/**
- * The one tool call that can be said to have caused `effect`, or undefined when that is not
- * exactly one call.
- *
- * Candidates are calls whose input names `needle`, that happened first, and that are within
- * `TURN_REACH` turns. Of those, only the nearest turn is considered: a later call supersedes an
- * earlier one, since a file edited twice was last edited by the most recent call to name it.
- *
- * Two calls in that nearest turn is the case worth dwelling on. Picking either would produce an
- * edge indistinguishable from a true one and wrong half the time, and a wrong edge is worse than
- * a missing one because the missing one is visible. So ambiguity yields nothing.
- */
-function soleMatchingCall(
-  calls: TraceEvent[],
-  effect: TraceEvent,
-  needle: string,
-): TraceEvent | undefined {
-  if (needle === '') return undefined;
-  const candidates = calls.filter(
-    (call) =>
-      call.seq < effect.seq &&
-      effect.turn - call.turn >= 0 &&
-      effect.turn - call.turn <= TURN_REACH &&
-      inputText(call).includes(needle),
-  );
-  if (candidates.length === 0) return undefined;
-  const nearest = Math.max(...candidates.map((c) => c.turn));
-  const inNearest = candidates.filter((c) => c.turn === nearest);
-  return inNearest.length === 1 ? inNearest[0] : undefined;
+// A snapshot may lag by one turn. Ambiguity in the nearer turn blocks fallback.
+function soleMatchingCall(calls: Map<number, TraceEvent[]>, effect: TraceEvent, needle: string) {
+  if (!needle) return;
+  for (const turn of [effect.turn, effect.turn - 1]) {
+    let match: TraceEvent | undefined;
+    for (const call of calls.get(turn) ?? []) {
+      if (call.seq >= effect.seq || !inputText(call).includes(needle)) continue;
+      if (match) return;
+      match = call;
+    }
+    if (match) return match;
+  }
 }
 
-/**
- * The longest string a graph node carries. A graph is about structure, not payloads.
- *
- * `agenticreplay_graph` answers an agent, and the answer lands in its context — so a `tool.call` whose
- * `input` holds a whole file body would spend that context on something the graph never uses. The
- * shape survives so a label can still read `input.path`; the bulk does not. `agenticreplay events` is one
- * command away when the full value is what you want.
- */
+/** Only the node label is clamped. Inference uses the original input. */
 const ATTR_MAX = 200;
 
 function clampValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') {
     return value.length <= ATTR_MAX ? value : `${value.slice(0, ATTR_MAX)}…`;
   }
-  if (depth >= 4 || value === null || typeof value !== 'object') return value;
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= 4) return '…';
   if (Array.isArray(value)) return value.slice(0, 20).map((v) => clampValue(v, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = clampValue(v, depth + 1);
+  const out: Record<string, unknown> = Object.hasOwn(value, '__proto__') ? Object.create(null) : {};
+  for (const key of Object.keys(value)) {
+    out[key] = clampValue((value as Record<string, unknown>)[key], depth + 1);
   }
   return out;
 }
@@ -188,22 +150,10 @@ function clampAttrs(attrs: Record<string, unknown>): Record<string, unknown> {
   return clampValue(attrs) as Record<string, unknown>;
 }
 
-/**
- * A run as nodes and edges, with every edge saying whether the trace vouches for it.
- *
- * Two kinds, and they are not interchangeable. A `recorded` edge came out of `causes`, which the
- * recorder wrote because it watched the relationship happen. An `inferred` edge was derived here,
- * just now, by the named rule — a filesystem snapshot is taken once per turn rather than once per
- * tool call, and shell frames are bucketed into turns by wall clock, so attributing an effect to a
- * *particular* call is a guess however good the heuristic is.
- *
- * Inferred edges are therefore never written back to the trace. That is the same discipline spec
- * §3 applies to checkpoints, which are derived and never recorded, and it exists so that a field
- * a third-party reader trusts never contains something agenticreplay made up.
- */
+/** Only explicit causes are recorded. Inferred links never go back into the trace. */
 export function runGraph(events: TraceEvent[]): RunGraph {
   const ordered = bySeq(events);
-  const present = new Set(ordered.map((e) => e.seq));
+  const calls = new Map<number, TraceEvent[]>();
   const nodes: GraphNode[] = ordered.map((e) => ({
     seq: e.seq,
     turn: e.turn,
@@ -211,14 +161,14 @@ export function runGraph(events: TraceEvent[]): RunGraph {
     ...(e.attrs === undefined ? {} : { attrs: clampAttrs(e.attrs) }),
   }));
 
-  const byType = new Map(ordered.map((e) => [e.seq, e.type]));
+  const byType = new Map<number, TraceEvent['type']>();
   const edges: GraphEdge[] = [];
 
   for (const event of ordered) {
     for (const cause of event.causes ?? []) {
       // A reader may have dropped an event type it did not know (spec §2.3), so an edge can name
       // an ancestor that is not here. Naming a node that does not exist is worse than no edge.
-      if (!present.has(cause)) continue;
+      if (cause >= event.seq || !byType.has(cause)) continue;
       const pair = `${byType.get(cause)}→${event.type}`;
       edges.push({
         from: cause,
@@ -227,23 +177,23 @@ export function runGraph(events: TraceEvent[]): RunGraph {
         rule: RECORDED_RULES[pair] ?? 'causes',
       });
     }
-  }
-
-  const calls = ordered.filter((e) => e.type === 'tool.call');
-  if (calls.length > 0) {
-    for (const event of ordered) {
-      const attrs = event.attrs ?? {};
-      let match: TraceEvent | undefined;
-      let rule = '';
-      if (event.type === 'shell.exec') {
-        match = soleMatchingCall(calls, event, commandOf(attrs['argv']));
-        rule = ARGV_RULE;
-      } else if (event.type === 'fs.change') {
-        const path = attrs['path'];
-        match = soleMatchingCall(calls, event, typeof path === 'string' ? path : '');
-        rule = PATH_RULE;
-      }
-      if (match) edges.push({ from: match.seq, to: event.seq, kind: 'inferred', rule });
+    byType.set(event.seq, event.type);
+    if (event.type === 'tool.call') {
+      const bucket = calls.get(event.turn);
+      if (bucket) bucket.push(event);
+      else calls.set(event.turn, [event]);
+    } else if (event.type === 'shell.exec' || event.type === 'fs.change') {
+      const shell = event.type === 'shell.exec';
+      const needle = shell ? commandOf(event.attrs?.argv) : event.attrs?.path;
+      if (typeof needle !== 'string') continue;
+      const match = soleMatchingCall(calls, event, needle);
+      if (match)
+        edges.push({
+          from: match.seq,
+          to: event.seq,
+          kind: 'inferred',
+          rule: shell ? ARGV_RULE : PATH_RULE,
+        });
     }
   }
 
@@ -271,16 +221,11 @@ export function chainTo(graph: RunGraph, seq: number): RunGraph {
 
   const kept = new Set<number>([seq]);
   const edges: GraphEdge[] = [];
-  const queue = [seq];
-  while (queue.length > 0) {
-    const at = queue.shift();
-    if (at === undefined) break;
+  for (const at of kept) {
     for (const edge of incoming.get(at) ?? []) {
       edges.push(edge);
       // A cycle is malformed rather than impossible, and it must not hang the walk.
-      if (kept.has(edge.from)) continue;
       kept.add(edge.from);
-      queue.push(edge.from);
     }
   }
 
@@ -290,46 +235,45 @@ export function chainTo(graph: RunGraph, seq: number): RunGraph {
   };
 }
 
-/**
- * The event a card about this run should be about, or undefined when nothing stands out.
- *
- * Which chain to draw *is* the feature. A card gets screenshotted whether or not it happens to be
- * the interesting one, so an arbitrary pick travels further than no card at all — hence a run with
- * nothing notable returns undefined and the caller refuses rather than drawing something.
- *
- * The order is failure first, then the largest visible effect: a command that exited non-zero, a
- * tool that reported an error, an error agenticreplay itself recorded, a replay divergence, and only then
- * the last file the run changed. Within a kind the last one wins, since that is where the run
- * ended up.
- */
+/** Prefer the last failure in the highest priority class, then the last file change. */
 export function pickChainTarget(events: TraceEvent[]): number | undefined {
-  const ordered = bySeq(events);
-  const last = (match: (e: TraceEvent) => boolean): number | undefined => {
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      const event = ordered[i];
-      if (event && match(event)) return event.seq;
+  let best = Infinity;
+  let seq: number | undefined;
+  for (const e of events) {
+    let rank: number;
+    switch (e.type) {
+      case 'shell.result':
+        if ((e.attrs?.exit_code ?? 0) === 0) continue;
+        rank = 0;
+        break;
+      case 'tool.result':
+        if (e.attrs?.is_error !== true) continue;
+        rank = 1;
+        break;
+      case 'error':
+        rank = 2;
+        break;
+      case 'divergence':
+        rank = 3;
+        break;
+      case 'fs.change':
+        rank = 4;
+        break;
+      default:
+        continue;
     }
-    return undefined;
-  };
-
-  return (
-    last((e) => e.type === 'shell.result' && (e.attrs?.['exit_code'] ?? 0) !== 0) ??
-    last((e) => e.type === 'tool.result' && e.attrs?.['is_error'] === true) ??
-    last((e) => e.type === 'error') ??
-    last((e) => e.type === 'divergence') ??
-    last((e) => e.type === 'fs.change')
-  );
-}
-
-/** Attributes as a plain record, since the envelope leaves them optional. */
-function toAttrs(event: TraceEvent): Record<string, unknown> {
-  return event.attrs ?? {};
+    if (seq === undefined || rank < best || (rank === best && e.seq > seq)) {
+      best = rank;
+      seq = e.seq;
+    }
+  }
+  return seq;
 }
 
 /** Tool calls that hand work to another agent, by the argument every harness gives them. */
 export function isDelegation(event: TraceEvent): boolean {
   if (event.type !== 'tool.call') return false;
-  const input = toAttrs(event)['input'];
+  const input = event.attrs?.input;
   if (input === null || typeof input !== 'object') return false;
   const shape = input as Record<string, unknown>;
   return typeof shape['subagent_type'] === 'string' || typeof shape['agent'] === 'string';
@@ -360,7 +304,7 @@ export function enclosingDelegation(
     const closes = closesAt.get(event.seq);
     // Still open at `seq`: an unclosed delegation ran to the end of the trace.
     if (closes !== undefined && closes < seq) continue;
-    const input = toAttrs(event)['input'] as Record<string, unknown> | undefined;
+    const input = event.attrs?.input as Record<string, unknown> | undefined;
     const subagent = String(input?.['subagent_type'] ?? input?.['agent'] ?? 'sub-agent');
     found = { seq: event.seq, subagent };
   }

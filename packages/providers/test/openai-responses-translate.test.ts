@@ -378,3 +378,39 @@ describe('responses SSE', () => {
     expect(sse).toContain('event: response.completed');
   });
 });
+
+// b78c8c8, 0ebb7a0. A replayed frame has the same sequence number.
+// A distinct frame can carry identical text. Test every interruption point.
+it('preserves each prefix of custom inputs and summaries under repeated SSE frames', () => {
+  const text = '日本語 xxxxxx\n{}';
+  for (const tool of [true, false]) {
+    const item = tool
+      ? { type: 'custom_tool_call', name: 'edit', id: 'item', call_id: 'call', input: '' }
+      : { type: 'reasoning', id: 'item', summary: [] };
+    const frames = [
+      { type: 'response.output_item.added', output_index: 0, item, sequence_number: 0 },
+      ...Array.from(text, (delta, i) => ({
+        type: tool
+          ? 'response.custom_tool_call_input.delta'
+          : 'response.reasoning_summary_text.delta',
+        item_id: 'item',
+        output_index: 0,
+        summary_index: 0,
+        delta,
+        sequence_number: i + 1,
+      })),
+    ].map((f) => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`);
+    for (let end = 1; end <= text.length; end++) {
+      const body = frames
+        .slice(0, end + 1)
+        .map((frame, i) => frame.repeat(1 + (i % 3)))
+        .join('');
+      const prefix = text.slice(0, end);
+      expect(parseResponsesSse(body).content).toEqual([
+        tool
+          ? { type: 'tool_use', name: 'edit', id: 'call', input: prefix }
+          : { type: 'thinking', text: prefix },
+      ]);
+    }
+  }
+});

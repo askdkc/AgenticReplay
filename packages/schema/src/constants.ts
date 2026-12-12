@@ -83,11 +83,13 @@ export const BLOB_REF_PATTERN = /^sha256:[0-9a-f]{64}$/;
  * one a writer happened to pick.
  */
 export const EVENT_LOG_FILE = 'events.jsonl';
+export const MAX_EVENT_SEGMENTS = 999_999;
 const EVENT_SEGMENT_NAME = /^events(?:\.([0-9]{6}))?\.jsonl$/;
 
 /** The file name for segment `index`, which is 1-based. */
 export function eventSegmentFileName(index: number): string {
-  if (!Number.isSafeInteger(index) || index < 1) throw new Error('invalid event segment index');
+  if (!Number.isSafeInteger(index) || index < 1 || index > MAX_EVENT_SEGMENTS)
+    throw new Error('invalid event segment index');
   return index === 1 ? EVENT_LOG_FILE : `events.${String(index).padStart(6, '0')}.jsonl`;
 }
 

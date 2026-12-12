@@ -333,3 +333,53 @@ describe('runGraph node attrs', () => {
     expect(String(input['content']).length).toBeLessThan(300);
   });
 });
+
+it('agrees with the nearest unique earlier call for every four-call turn assignment', () => {
+  for (let code = 0; code < 5 ** 4; code++) {
+    const effect = ev(4, 'fs.change', { turn: 2, attrs: { path: 'file' } });
+    const calls = [0, 1, 3, 5].map((seq, i) => {
+      const variant = Math.floor(code / 5 ** i) % 5;
+      return ev(seq, 'tool.call', {
+        turn: variant % 4,
+        attrs: { input: variant === 4 ? 'other' : 'file' },
+      });
+    });
+    const eligible = calls.filter(
+      (c) => c.seq < 4 && [1, 2].includes(c.turn) && c.attrs?.input === 'file',
+    );
+    const nearest = eligible.filter((c) => c.turn === Math.max(...eligible.map((x) => x.turn)));
+    const edges = runGraph([effect, ...calls.reverse()]).edges;
+    expect(
+      edges.map((e) => e.from),
+      String(code),
+    ).toEqual(nearest.length === 1 ? [nearest[0]!.seq] : []);
+  }
+});
+
+it('never draws a self or future cause, even on malformed input', () => {
+  for (let seq = 0; seq < 6; seq++) {
+    const events = Array.from({ length: 6 }, (_, i) =>
+      ev(i, 'note', { causes: i === seq ? [0, 1, 2, 3, 4, 5] : [] }),
+    );
+    expect(runGraph(events).edges.map((e) => e.from)).toEqual(
+      Array.from({ length: seq }, (_, i) => i),
+    );
+  }
+});
+
+it('keeps nested tool bodies out of graph labels at any depth', () => {
+  for (let depth = 0; depth < 10; depth++) {
+    let input: unknown = 'x'.repeat(5000);
+    for (let i = 0; i < depth; i++) input = { part: input };
+    const event = ev(0, 'tool.call', { attrs: { input } });
+    expect(JSON.stringify(runGraph([event])).length).toBeLessThan(500);
+    expect(JSON.stringify(event)).toContain('x'.repeat(5000));
+  }
+});
+
+it('preserves reserved JSON keys as ordinary data in labels', () => {
+  const attrs = JSON.parse('{"__proto__":{"label":"data"},"constructor":"text"}');
+  const label = runGraph([ev(0, 'note', { attrs })]).nodes[0]!.attrs!;
+  expect(JSON.stringify(label)).toBe(JSON.stringify(attrs));
+  expect(label.label).toBeUndefined();
+});

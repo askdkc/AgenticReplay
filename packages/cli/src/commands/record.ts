@@ -14,7 +14,6 @@ import {
   createProxy,
   unusableOrigin,
   recordableOrigin,
-  RunCa,
   type NetExchange,
   type NetRequest,
   type RecordedExchange,
@@ -110,7 +109,8 @@ export async function recordCommand(
   const sweptStale = await sweepStaleTransports().catch(() => 0);
   if (sweptStale > 0) out.info('transports.swept', { stale: sweptStale });
 
-  const minted: RunCa[] = [];
+  // Setup can fail before the proxy has started and before the normal drain exists.
+  const onFailure: Array<() => Promise<unknown>> = [];
   // Transport directories, disposed here if the run throws before their drain reaches them. Both
   // hold material written by a process agenticreplay does not own — the agent's shells, the agent's own
   // interpreter — and a run that dies partway must not leave either behind.
@@ -120,11 +120,9 @@ export async function recordCommand(
   // both transports from the moment each is pushed, and stopped on every exit path below.
   const stopHeartbeat = touchTransports(transports);
   try {
-    return await runRecording(args, out, cwd, minted, transports);
+    return await runRecording(args, out, cwd, onFailure, transports);
   } catch (err) {
-    for (const ca of minted) {
-      await ca.dispose().catch(() => undefined);
-    }
+    for (const dispose of onFailure.reverse()) await dispose().catch(() => undefined);
     for (const dir of transports) {
       await discardShellFrames(dir).catch(() => undefined);
     }
@@ -167,7 +165,7 @@ async function runRecording(
   args: ParsedArgs,
   out: Output,
   cwd: string,
-  minted: RunCa[],
+  onFailure: Array<() => Promise<unknown>>,
   transports: string[],
 ): Promise<RecordResult> {
   const registry = defaultAdapters();
@@ -232,8 +230,9 @@ async function runRecording(
     argv: [agentName ?? adapter.id, ...args.passthrough],
     cwd,
     agenticreplayVersion: AGENTICREPLAY_VERSION,
-    ...(recordStorageLimits() === undefined ? {} : { storageLimits: recordStorageLimits()! }),
+    storageLimits: recordStorageLimits(),
   });
+  onFailure.push(() => writer.suspend());
   const captureFs = args.bool('fs', true);
   let fs: FsCapture | undefined;
   if (captureFs) {
@@ -248,6 +247,7 @@ async function runRecording(
       });
       // Read once, before the agent touches anything: `git` describes the state the run started
       // from, which is what makes it a reproduction instruction rather than a postscript.
+      onFailure.push(fs.dispose.bind(fs));
       writer.setGit(await fs.gitInfo());
     } catch (err) {
       // Filesystem capture is valuable but not essential; losing it should degrade the trace,
@@ -431,8 +431,8 @@ async function runRecording(
     onRequestStart: startRequest,
     onNetExchange: finishRequest,
   });
-  if (tls.ca) minted.push(tls.ca);
   const ca = tls.ca;
+  if (ca) onFailure.push(() => ca.dispose());
 
   // The mirror of the warning inside `setupTlsCapture`, which fires when hosts are named without
   // interception. This one fires when interception is the adapter's *only* route to the traffic
@@ -1020,7 +1020,6 @@ async function runRecording(
     await writes.drain().catch(() => writer.markCaptureIncomplete('storage_failure'));
     await drainModkh();
     await diagnoseToolCalls();
-    if (fs) await fs.dispose().catch(() => undefined);
     await writer
       .append({ type: 'run.end', actor: 'agenticreplay', turn, attrs: { error: String(err) } })
       .catch(() => undefined);

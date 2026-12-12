@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import type { BlobRef, Manifest, TraceEvent } from '@agenticreplay/schema';
 import { EVENT_TYPES, assertManifest, isBlobRef, validateEvent } from '@agenticreplay/schema';
 import { BlobStore } from './blobs.js';
-import { eventLogLayout, hashRunEventLog } from './event-log.js';
+import { eventLogLayout, checkEventLog } from './event-log.js';
 
 /** A line the reader could not use. Reported, never repaired (spec §6). */
 export interface ReadProblem {
@@ -155,7 +155,7 @@ export class TraceReader {
         // A segment with nothing in it is not evidence of anything, and a run that left one behind
         // a later file is a rotation that was interrupted. Said out loud, because a reader told
         // "the log is these files" would otherwise take an empty middle as a quiet stretch.
-        if (!isLastFile && n === 0) {
+        if (!isLastFile && !held) {
           this.#problems.push({
             line: 0,
             file: segment.name,
@@ -186,11 +186,13 @@ export class TraceReader {
   }
 
   async verifyIntegrity(): Promise<IntegrityResult> {
-    const files = await this.files();
-    const actual = await hashRunEventLog(this.#runDir, this.#manifest);
+    const { files, actual, problems } = await checkEventLog(
+      await eventLogLayout(this.#runDir, this.#manifest),
+    );
+    this.#problems = problems.map((reason) => ({ line: 0, reason }));
     const expected = this.#manifest.integrity?.events_sha256;
     if (expected === undefined) return { ok: false, state: 'unsealed', actual, files };
-    return expected === actual
+    return !problems.length && expected === actual
       ? { ok: true, state: 'verified', expected, actual, files }
       : { ok: false, state: 'mismatch', expected, actual, files };
   }
@@ -208,7 +210,7 @@ export class TraceReader {
       this.#problems.push({ line: held.line, file, reason });
       return undefined;
     }
-    const type = (value as { type?: unknown }).type;
+    const type = (value as { type?: unknown } | null)?.type;
     if (typeof type !== 'string' || !KNOWN_TYPES.has(type)) {
       this.#problems.push({
         line: held.line,

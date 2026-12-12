@@ -68,6 +68,30 @@ describe('exportTraceHtml', () => {
     },
   );
 
+  // 17ba556. Only a diagnostic bound to this exact local recording belongs in shared HTML.
+  it('exports a diagnostic exactly when every binding matches', async () => {
+    const dir = await fixture('binding', {
+      manifest: manifest({ adapter: { id: 'kiokuko-dsh' } }),
+    });
+    const out = join(dir, 'out.html');
+    for (let mask = 0; mask < 16; mask++) {
+      const status = {
+        format: mask & 1 ? 'other' : 'dsh.capture-status.v1',
+        httpCapture: Boolean(mask & 2),
+        runId: mask & 4 ? 'run_def456' : 'run_abc123',
+        state: mask & 8 ? 'complete' : 'failed',
+        lastErrorCode: 'PRIVATE-DETAIL',
+        missingEvents: -1,
+        unresolvedCalls: 1.5,
+      };
+      await writeFile(join(dir, 'capture-status.json'), JSON.stringify(status));
+      await exportTraceHtml(dir, out);
+      const html = await readFile(out, 'utf8');
+      expect(html.includes('DSH recording failed'), String(mask)).toBe(mask === 0);
+      expect(html).not.toMatch(/PRIVATE-DETAIL|Missing events: -1|Unresolved calls: 1\.5/);
+    }
+  });
+
   it('ignores unbound, unreadable, or oversized DSH diagnostics', async () => {
     const dir = await fixture('unsafe-diagnostic', {
       manifest: manifest({ adapter: { id: 'kiokuko-dsh' } }),
@@ -238,11 +262,29 @@ describe('exportTraceHtml', () => {
   });
 });
 
-/**
- * The viewer reads a run off disk without depending on @agenticreplay/core, so it has its own copy
- * of the file-walking rule — and this is what holds the two together (spec §1.1).
- */
 describe('exporting a rotated run', () => {
+  it('reports every gap in a live trace while preserving its surviving events', async () => {
+    const { readTraceDir } = await import('../src/trace-dir.js');
+    for (let gap = 2; gap <= 4; gap++) {
+      const dir = await fixture('live-gap', {
+        manifest: manifest(),
+        events: [ev({ seq: 0, type: 'run.start' })],
+      });
+      const expected = [0];
+      for (let index = 2; index <= 5; index++) {
+        if (index === gap) continue;
+        expected.push(index - 1);
+        await writeFile(
+          join(dir, 'events.00000' + index + '.jsonl'),
+          JSON.stringify(ev({ seq: index - 1, type: 'note' })) + '\n',
+        );
+      }
+      const trace = await readTraceDir(dir);
+      expect(trace.events.map((e) => e.seq)).toEqual(expected);
+      expect(trace.skippedLines).toBeGreaterThan(0);
+    }
+  });
+
   it('includes the events in every segment, in seq order', async () => {
     const dir = await tempRunDir('rotated');
     scratch.push(dir);

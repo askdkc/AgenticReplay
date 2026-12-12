@@ -4,7 +4,7 @@ import { openTurnStore, type TurnReceipt } from './codex-turn-store.js';
 import { createServer, type Socket } from 'node:net';
 import { chmod, lstat, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, basename } from 'node:path';
-import { TraceWriter, captureDirectoryName, hashEventLog } from '@agenticreplay/core';
+import { TraceWriter, captureDirectoryName } from '@agenticreplay/core';
 import {
   codexDialect,
   type NetExchange,
@@ -236,9 +236,9 @@ async function openCapture(
       }
       const manifest = await writer.close();
       const [sessionId, turnId] = JSON.parse(turn.key) as [string, string];
-      // Every file of the run, in `seq` order: the receipt's digest has to describe the recording
-      // the reader will open, and a rotated run's events continue past its first file.
-      const eventsSha256 = await hashEventLog(writer.eventPaths);
+      // close() hashes the ordered segments. Bind the receipt to the exact root it sealed.
+      const eventsSha256 = manifest.integrity?.events_sha256;
+      if (!eventsSha256) throw new Error('sealed turn has no event digest');
       const shared: SharedTurnReceipt = {
         schemaVersion: 1,
         receiptId: createHash('sha256')

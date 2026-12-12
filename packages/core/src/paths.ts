@@ -121,46 +121,40 @@ async function factsOf(dir: string): Promise<Omit<RunRef, 'runId' | 'dir'>> {
   return { createdAt: new Date((await stat(dir)).mtimeMs).toISOString() };
 }
 
-/** Every recorded run in the workspace, newest first. */
-export async function listRuns(cwd: string): Promise<RunRef[]> {
+/** Filter directory names before opening manifests. Duplicate IDs still use listing order. */
+async function matchingRuns(cwd: string, selector?: string): Promise<RunRef[]> {
   const root = runsDir(cwd);
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const runs: RunRef[] = [];
-  for (const e of entries) {
-    const runId = runIdFromDirectory(e.name);
-    if (!e.isDirectory() || runId === undefined) continue;
-    const dir = join(root, e.name);
-    runs.push({ runId, dir, ...(await factsOf(dir)) });
+  const pending: Promise<RunRef>[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const runId = runIdFromDirectory(entry.name);
+    if (!runId || (selector && selector !== runId && selector !== entry.name)) continue;
+    const dir = join(root, entry.name);
+    pending.push(factsOf(dir).then((facts) => ({ runId, dir, ...facts })));
+    if (pending.length === 16) runs.push(...(await Promise.all(pending.splice(0))));
   }
-  return runs.sort((a, b) =>
-    a.createdAt === b.createdAt
-      ? b.runId.localeCompare(a.runId)
-      : b.createdAt.localeCompare(a.createdAt),
+  runs.push(...(await Promise.all(pending)));
+  return runs.sort(
+    (a, b) => b.createdAt.localeCompare(a.createdAt) || b.runId.localeCompare(a.runId),
   );
 }
 
-/**
- * Resolves the CLI's run argument: `last` for the newest run, anything else as a run id.
- */
+/** Every recorded run in the workspace, newest first. */
+export function listRuns(cwd: string): Promise<RunRef[]> {
+  return matchingRuns(cwd);
+}
+
 export async function resolveRunSelector(cwd: string, selector: string): Promise<RunRef> {
-  if (selector === 'last') {
-    const runs = await listRuns(cwd);
-    const newest = runs[0];
-    if (!newest) {
-      throw new Error(
-        `no runs recorded in ${runsDir(cwd)} — record one first: agenticreplay record -- <your agent>`,
-      );
-    }
-    return newest;
-  }
-  if (runIdFromDirectory(selector) === undefined)
+  const last = selector === 'last';
+  if (!last && !runIdFromDirectory(selector))
     throw new Error(`not a valid run id: ${JSON.stringify(selector)}`);
-  const found = (await listRuns(cwd)).find(
-    (r) =>
-      r.runId === selector ||
-      r.dir.normalize('NFC') === join(runsDir(cwd), selector).normalize('NFC'),
+  const [found] = await matchingRuns(cwd, last ? undefined : selector);
+  if (found) return found;
+  throw new Error(
+    last
+      ? `no runs recorded in ${runsDir(cwd)} — record one first: agenticreplay record -- <your agent>`
+      : `no run ${selector} in ${runsDir(cwd)} — list runs with: agenticreplay list`,
   );
-  if (!found)
-    throw new Error(`no run ${selector} in ${runsDir(cwd)} — list runs with: agenticreplay list`);
-  return found;
 }

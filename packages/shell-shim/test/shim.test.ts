@@ -291,6 +291,34 @@ describe('shell shim', () => {
     // ran. Only the three above reach the arithmetic.
   });
 
+  // afd3a80. A bad timestamp cannot poison the drain of later commands.
+  it('keeps unclocked commands and rejects dates outside the event range', async () => {
+    const cases = [
+      undefined,
+      null,
+      false,
+      0,
+      [],
+      [2025],
+      { toString: 'bad' },
+      'invalid',
+      '0000-01-01T00:00:00.000Z',
+      '9999-12-31T23:59:59.999Z',
+    ];
+    const frames = cases.flatMap((startedAt) =>
+      [-1, 0, 1, 1e16].map((durationMs) => ({ name: 'sh', argv: ['ok'], startedAt, durationMs })),
+    );
+    await writeFile(shim.framesPath, frames.map((f) => JSON.stringify(f)).join('\n'));
+    const expected = frames.filter((f) => {
+      if (typeof f.startedAt !== 'string' || Number.isNaN(Date.parse(f.startedAt))) return true;
+      const year = new Date(Date.parse(f.startedAt) + f.durationMs).getUTCFullYear();
+      return year >= 0 && year <= 9999;
+    });
+    const actual = await readShellFrames(shim.framesPath);
+    expect(actual.map((f) => f.durationMs)).toEqual(expected.map((f) => f.durationMs));
+    for (const frame of actual) expect(() => Date.parse(frame.startedAt)).not.toThrow();
+  });
+
   it('keeps a frame whose startedAt is absent, which the consumer also handles', async () => {
     // The bound applies only when there is an instant to bound, and "absent" is one of the two
     // ways there is none. Requiring a *string* rejected it — out of step with the MCP reader

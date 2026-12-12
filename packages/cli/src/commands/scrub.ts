@@ -7,6 +7,7 @@ import {
   TEMPORARY_DELTA_FILE_NAME,
   blobFileDigest,
   encodeBlob,
+  eventLogLayout,
   readBlobFile,
   readBlobDeltaBase,
   Redactor,
@@ -15,7 +16,6 @@ import {
 } from '@agenticreplay/core';
 import { runGit, runGitRaw } from '@agenticreplay/fs-capture';
 import {
-  EVENT_LOG_FILE,
   eventSegmentIndex,
   validateEvent,
   validateManifest,
@@ -139,6 +139,9 @@ export async function scrubCommand(
     removals += redactor.records().reduce((sum, r) => sum + r.count, 0) - before;
   }
 
+  const layout = await eventLogLayout(runDir, manifest as unknown as Manifest);
+  if (layout.problems.length)
+    throw new Error('cannot scrub an incomplete event log: ' + layout.problems.join(', '));
   const pending: PendingWrite[] = [];
   /** The redaction ledger, which is appended to rather than scrubbed — reported, never counted. */
   let ledger: string | undefined;
@@ -221,16 +224,24 @@ export async function scrubCommand(
   // the one being written, and the name it is written under may be some other blob's old name.
   for (const write of pending) stale.delete(write.path);
 
-  // Every event file, line by line, so a truncated final line stays tolerable. A rotated run keeps
-  // its later events in the next segments, and a scrub that only reached `events.jsonl` would report
-  // a clean run over the half of it it never opened.
-  const segmentNames = await scrubSegmentNames(runDir, manifest);
-  /** Each file's rewritten text, in `seq` order; concatenated, they are the run's new event log. */
-  const nextSegments: { name: string; text: string }[] = [];
+  // Hash both versions while each file is in memory. Only changed text belongs in pending.
+  const integrity = manifest.integrity;
+  const priorRoot = createHash('sha256');
+  const nextRoot = createHash('sha256');
+  const nextSegments: typeof layout.recorded = [];
   let eventsRewritten = false;
   let lineNumber = 0;
-  for (const name of segmentNames) {
-    const original = await readFile(join(runDir, name), 'utf8');
+  for (const [i, { name, path }] of layout.segments.entries()) {
+    const bytes = await readFile(path);
+    const original = bytes.toString('utf8');
+    priorRoot.update(bytes);
+    const recorded = layout.recorded[i];
+    if (
+      recorded &&
+      (recorded.bytes !== bytes.length ||
+        recorded.sha256 !== createHash('sha256').update(bytes).digest('hex'))
+    )
+      throw new Error('cannot scrub an incomplete event log: ' + name);
     const scrubbedLines: string[] = [];
     for (const line of original.split('\n')) {
       lineNumber += 1;
@@ -261,14 +272,32 @@ export async function scrubCommand(
       // digest of the same shape.
       scrubbedLines.push(moved.size === 0 ? kept : retargetLine(kept, moved));
     }
-    const rewritten = `${scrubbedLines.join('\n')}\n`;
-    nextSegments.push({ name, text: rewritten });
+    if (recorded && scrubbedLines.length !== recorded.last_seq - recorded.first_seq + 1)
+      throw new Error('cannot scrub an incomplete event log: ' + name);
+    const rewritten = scrubbedLines.length ? `${scrubbedLines.join('\n')}\n` : '';
+    nextRoot.update(rewritten);
+    if (recorded)
+      nextSegments.push(
+        rewritten === original
+          ? recorded
+          : {
+              ...recorded,
+              bytes: Buffer.byteLength(rewritten),
+              sha256: createHash('sha256').update(rewritten).digest('hex'),
+            },
+      );
     if (rewritten !== original) {
       eventsRewritten = true;
-      pending.push({ path: join(runDir, name), contents: rewritten });
+      pending.push({ path, contents: rewritten });
       filesChanged += 1;
     }
   }
+  if (
+    isRecord(integrity) &&
+    typeof integrity.events_sha256 === 'string' &&
+    priorRoot.digest('hex') !== integrity.events_sha256
+  )
+    throw new Error('cannot scrub an incomplete event log: integrity root mismatch');
   if (reverted > 0) {
     out.plain(`  ${reverted} event(s) were put back unchanged — what they matched is STILL here`);
     out.plain('  next: widen the match, or delete the run outright');
@@ -286,48 +315,12 @@ export async function scrubCommand(
     (text) => redactor.redactString(text, 'scrub').hits.length > 0,
   );
 
-  const integrity = manifest.integrity;
   if (isRecord(integrity) && (eventsRewritten || moved.size > 0)) {
-    // Refresh the digest so `verifyIntegrity` still passes over the scrubbed files. Only when
-    // something was actually rewritten: recomputing it unconditionally would quietly repair a
-    // digest that never matched, which is exactly the tampering the digest exists to expose.
-    //
-    // Hashed from the bytes about to be written rather than re-read from disk, because under
-    // `--dry-run` nothing is written — and a digest that depends on the write having happened is
-    // a digest that silently means two different things. Concatenating in `seq` order is what makes
-    // it the same root for a rotated run: the digest covers the log, not its first file.
-    manifest.integrity = {
-      ...integrity,
-      ...(eventsRewritten
-        ? {
-            events_sha256: nextSegments
-              .reduce((hash, segment) => hash.update(segment.text, 'utf8'), createHash('sha256'))
-              .digest('hex'),
-          }
-        : {}),
-      // Each segment's own identity changes with its bytes. Leaving the recorded sizes and hashes
-      // describing the pre-scrub files is the same false claim as a stale root: a reader that walks
-      // the list would verify the run against content that is no longer there.
-      ...(eventsRewritten && Array.isArray(integrity['segments'])
-        ? {
-            segments: (integrity['segments'] as unknown[]).map((entry) => {
-              if (!isRecord(entry) || typeof entry['name'] !== 'string') return entry;
-              const next = nextSegments.find((segment) => segment.name === entry['name']);
-              if (next === undefined) return entry;
-              const bytes = Buffer.byteLength(next.text, 'utf8');
-              return {
-                ...entry,
-                bytes,
-                sha256: createHash('sha256').update(next.text, 'utf8').digest('hex'),
-              };
-            }),
-          }
-        : {}),
-      // The store changes shape when a blob moves, and not only by renaming: two blobs whose one
-      // difference was the material being removed scrub to the same content and become one file.
-      // A count left describing the store as it was is the same false claim as a stale digest.
-      ...(moved.size === 0 ? {} : { blob_count: blobCountAfter(blobPaths, stale, pending) }),
-    };
+    if (eventsRewritten) {
+      integrity.events_sha256 = nextRoot.digest('hex');
+      if (nextSegments.length) integrity.segments = nextSegments;
+    }
+    if (moved.size) integrity.blob_count = blobCountAfter(blobPaths, stale, pending);
   }
   const counts = manifest.counts;
   if (isRecord(counts) && moved.size > 0 && typeof counts['blobs'] === 'number') {
@@ -634,34 +627,6 @@ function manifestAdvice(runDir: string): string {
  */
 const SCRUBBED_FILES = new Set(['manifest.json', 'redactions.json']);
 const SCRUBBED_DIRS = new Set(['blobs', 'fs']);
-
-/**
- * The event files of a run, in `seq` order, from the manifest or the directory.
- *
- * The manifest is authoritative — only it can say a rotated run is short a file — and the listing
- * is the fallback for a run sealed before rotation existed. Sorted by numeric index rather than by
- * name so `events.000010.jsonl` follows `events.000009.jsonl` rather than `events.000002.jsonl`.
- */
-async function scrubSegmentNames(
-  runDir: string,
-  manifest: Record<string, unknown>,
-): Promise<string[]> {
-  const integrity = manifest['integrity'];
-  const recorded = isRecord(integrity) ? integrity['segments'] : undefined;
-  if (Array.isArray(recorded) && recorded.length > 0) {
-    const names = recorded
-      .map((entry) =>
-        isRecord(entry) && typeof entry['name'] === 'string' ? entry['name'] : undefined,
-      )
-      .filter((name): name is string => name !== undefined);
-    if (names.length > 0) return names;
-  }
-  const found = (await readdir(runDir))
-    .map((name) => ({ name, index: eventSegmentIndex(name) }))
-    .filter((entry): entry is { name: string; index: number } => entry.index !== undefined);
-  if (found.length === 0) return [EVENT_LOG_FILE];
-  return found.sort((a, b) => a.index - b.index).map((entry) => entry.name);
-}
 
 /** Whether a top-level directory entry is part of what scrub rewrites. */
 function isScrubbedEntry(entry: { name: string; isDirectory(): boolean }): boolean {

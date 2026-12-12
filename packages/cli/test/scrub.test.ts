@@ -897,6 +897,31 @@ describe('scrubbing a rotated run', () => {
     return writer.runDir;
   }
 
+  it.each(['missing', 'extra', 'truncated', 'wrong digest', 'wrong root'])(
+    'stops before any rewrite on a %s segment',
+    async (mode) => {
+      const dir = await makeRotatedRun();
+      const path = join(dir, 'manifest.json');
+      if (mode === 'extra') await writeFile(join(dir, 'events.999999.jsonl'), SECRET);
+      else if (mode === 'truncated') await writeFile(join(dir, 'events.000002.jsonl'), '');
+      else if (mode === 'wrong digest' || mode === 'wrong root') {
+        const manifest = JSON.parse(await readFile(path, 'utf8'));
+        if (mode === 'wrong root') manifest.integrity.events_sha256 = '0'.repeat(64);
+        else manifest.integrity.segments[0].sha256 = 'f'.repeat(64);
+        await writeFile(path, JSON.stringify(manifest));
+      } else await rm(join(dir, 'events.000002.jsonl'));
+      const files = (await readdir(dir)).filter(
+        (name) => name === 'manifest.json' || name.startsWith('events.'),
+      );
+      const snapshot = () => Promise.all(files.map((name) => readFile(join(dir, name), 'utf8')));
+      const before = await snapshot();
+      await expect(
+        scrubCommand(parseArgs(['scrub', 'last', '--match', SECRET]), out, cwd),
+      ).rejects.toThrow(/incomplete event log/);
+      expect(await snapshot()).toEqual(before);
+    },
+  );
+
   it('rewrites the segment the material is in and refreshes the whole-log digest', async () => {
     const runDir = await makeRotatedRun();
     const before = await (await TraceReader.open(runDir)).verifyIntegrity();

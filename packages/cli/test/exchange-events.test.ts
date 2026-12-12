@@ -633,3 +633,54 @@ it('leaves indistinguishable attempts open even when the request echoes their to
   d.restore({ type: 'tool.result', seq: 3, attrs: result!.attrs, payload: 'reply' });
   expect(d.unresolved().map((c) => c.seq)).toEqual([1, 2]);
 });
+
+// 4ecad34, 783bbcd, 0e68552, 55973a5, c9473ad. Recovery must see the
+// same remaining attempts as a live writer, even when a client resends its history.
+it('links only persisted attempts across every order of four reused call IDs', () => {
+  function* orders(xs: number[]): Generator<number[]> {
+    if (!xs.length) yield [];
+    for (const x of xs) for (const tail of orders(xs.filter((y) => x !== y))) yield [x, ...tail];
+  }
+  for (const order of orders([0, 1, 2, 3])) {
+    const calls = order.map((_, seq) => ({
+      seq,
+      type: 'tool.call',
+      attrs: { name: 'lookup', tool_use_id: 'reused', input: { i: seq, q: 'x' } },
+    }));
+    const history: Parameters<ExchangeEventDeriver['restore']>[0][] = [...calls];
+    const live = new ExchangeEventDeriver();
+    for (const call of calls) live.restore(call);
+    const open = new Set(order);
+    for (const i of order) {
+      const receipt = JSON.stringify({ status: i % 2 ? 'error' : 'ok', output: 'payload' });
+      const request = {
+        model: 'fixture',
+        messages: [
+          {
+            role: 'assistant' as const,
+            content: [
+              { type: 'tool_use' as const, id: 'reused', name: 'lookup', input: { q: 'x', i } },
+            ],
+          },
+          {
+            role: 'user' as const,
+            content: [{ type: 'tool_result' as const, tool_use_id: 'reused', content: receipt }],
+          },
+        ],
+      };
+      const [result] = live.deriveToolResults(request, 'known');
+      expect(result).toMatchObject({ callSeq: i, attrs: { is_error: Boolean(i % 2) } });
+      expect(live.unresolved()).toHaveLength(open.size);
+      const saved = { seq: history.length, type: 'tool.result', attrs: result!.attrs, causes: [i] };
+      history.push(saved);
+      live.restore(saved);
+      open.delete(i);
+      const recovered = new ExchangeEventDeriver();
+      for (const event of history) recovered.restore(event);
+      for (const d of [live, recovered]) {
+        expect(new Set(d.unresolved().map((c) => c.seq))).toEqual(open);
+        expect(d.deriveToolResults(request, 'known')).toEqual([]);
+      }
+    }
+  }
+});

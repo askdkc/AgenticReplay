@@ -1,18 +1,11 @@
-/**
- * Reads a run directory straight off disk, per spec §1. Deliberately does not depend on
- * @agenticreplay/core: the format is the contract, and a reader that only knows the spec proves it.
- */
-
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { eventLogLayout } from '@agenticreplay/core';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   EVENT_LOG_FILE,
   assertManifest,
-  eventSegmentFileName,
-  eventSegmentIndex,
   type Manifest,
   type TraceEvent,
-  type TraceSegment,
 } from '@agenticreplay/schema';
 import { readCaptureDiagnostic, type CaptureDiagnostic } from './capture-diagnostic.js';
 import { readViewerBlob } from './blob-file.js';
@@ -31,7 +24,7 @@ export interface TraceDirContents {
   events: TraceEvent[];
   /** Blob text by `$blob` reference. A digest absent here renders as an omitted payload. */
   blobs: Record<string, string>;
-  /** Lines that were not parseable JSON — a truncated tail, most often (spec §2). */
+  /** Unreadable lines and reported problems with the segment set. */
   skippedLines: number;
   /** Blobs left out: missing, binary, or past the byte cap. */
   omittedBlobs: number;
@@ -51,35 +44,18 @@ export function bodyText(text: string): string {
   }
 }
 
-/**
- * The event files of a run, in `seq` order.
- *
- * The manifest's segment list is authoritative when it is there, because only it can distinguish a
- * rotated run from one whose later file was deleted. The directory listing is the fallback for a
- * run whose manifest predates rotation or was never sealed, and it is sorted by the numeric index
- * rather than by name so a run past segment 9 does not read out of order.
- */
+// Live views also watch a file that has been announced but has yet to appear.
 export async function eventFileNames(runDir: string, manifest: Manifest): Promise<string[]> {
-  const recorded: TraceSegment[] | undefined = manifest.integrity?.segments;
-  if (recorded !== undefined && recorded.length > 0) return recorded.map((segment) => segment.name);
-  const entries = await readdir(runDir).catch(() => []);
-  const found: { name: string; index: number }[] = [];
-  for (const name of entries) {
-    const index = eventSegmentIndex(name);
-    if (index === undefined) continue;
-    found.push({ name, index });
-  }
-  if (found.length === 0) return [EVENT_LOG_FILE];
-  found.sort((a, b) => a.index - b.index);
-  // A gap is not filled in: the viewer shows what is there, and a run missing its middle file must
-  // not be read as if the later segments were contiguous with the first.
-  return found.map((entry) => entry.name);
+  const recorded = manifest.integrity?.segments;
+  if (recorded?.length) return recorded.map((segment) => segment.name);
+  const { segments } = await eventLogLayout(runDir, manifest);
+  return segments.length ? segments.map((s) => s.name) : [EVENT_LOG_FILE];
 }
 
 /** The last file of a run, which a live view has to watch for changes. */
 export async function liveEventFileName(runDir: string, manifest: Manifest): Promise<string> {
   const names = await eventFileNames(runDir, manifest);
-  return names.at(-1) ?? eventSegmentFileName(1);
+  return names.at(-1) ?? EVENT_LOG_FILE;
 }
 
 /** Blob text, or null when the bytes are not text we can safely put in an HTML document. */
@@ -109,15 +85,15 @@ export async function readTraceDir(
   assertManifest(manifest);
 
   const events: TraceEvent[] = [];
-  let skippedLines = 0;
-  for (const name of await eventFileNames(runDir, manifest)) {
+  // Share file ordering and damage detection while keeping unfamiliar event types visible.
+  const layout = await eventLogLayout(runDir, manifest);
+  let skippedLines = layout.problems.length;
+  for (const { path } of layout.segments) {
     let eventsText = '';
     try {
-      eventsText = await readFile(join(runDir, name), 'utf8');
+      eventsText = await readFile(path, 'utf8');
     } catch {
-      // A segment the manifest names and the directory lacks stays silent here, exactly as a
-      // missing events.jsonl always did: the viewer renders what it read. `skippedLines` is
-      // incremented so the page does not report a clean read of a run it could not fully open.
+      // A live file may disappear after discovery.
       skippedLines += 1;
       continue;
     }

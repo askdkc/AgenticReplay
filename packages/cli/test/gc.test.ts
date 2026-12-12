@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -151,6 +151,39 @@ describe('gc', () => {
   });
 
   describe('--keep', () => {
+    it('protects the newest directory when a legacy copy has the same ID', async () => {
+      const fresh = await makeRun();
+      const [run] = await listRuns(cwd);
+      const legacy = join(cwd, '.agenticreplay', 'runs', run!.runId);
+      await cp(fresh, legacy, { recursive: true });
+      await ageRun(legacy, DAY);
+      for (const dry of [true, false]) {
+        const result = await gcCommand(
+          parseArgs(['gc', '--keep', '1', ...(dry ? ['--dry-run'] : [])]),
+          out,
+          cwd,
+        );
+        expect(result.runsRemoved).toBe(1);
+        expect(await exists(fresh)).toBe(true);
+        expect(await exists(legacy)).toBe(dry);
+      }
+    });
+
+    it('preserves the full parent closure in every three-run functional graph', async () => {
+      const dirs = await Promise.all([makeRun(), makeRun(), makeRun()]);
+      for (const [i, dir] of dirs.entries()) await ageRun(dir, i * DAY);
+      const runs = await listRuns(cwd);
+      for (let code = 0; code < 27; code++) {
+        const parent = dirs.map((_, i) => Math.floor(code / 3 ** i) % 3);
+        for (const [i, dir] of dirs.entries())
+          await patchManifest(dir, { parent_run: runs[parent[i]!]!.runId });
+        // Every reachable vertex is within two edges of the one protected run.
+        const reachable = new Set([0, parent[0], parent[parent[0]!]!]);
+        const result = await gcCommand(parseArgs(['gc', '--keep', '1', '--dry-run']), out, cwd);
+        expect(result.runsRemoved, String(code)).toBe(3 - reachable.size);
+      }
+    });
+
     it('keeps the n most recent runs and removes the rest', async () => {
       const a = await makeRun();
       const b = await makeRun();
@@ -436,59 +469,69 @@ describe('gc', () => {
  * cannot take back.
  */
 describe('gc on a rotated run', () => {
-  it('keeps blobs referenced only from a later segment', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'agenticreplay-gc-rot-'));
-    const out = new Output({ write: () => {}, isTTY: false });
-    const writer = await TraceWriter.create(join(root, '.agenticreplay', 'runs'), {
-      adapter: { id: 'test' },
-      argv: ['test'],
-      cwd: root,
-      agenticreplayVersion: '0.1.0',
-      storageLimits: { eventBytes: 700, runEventBytes: 64 * 1024 },
-    });
-    try {
-      await writer.append({ type: 'run.start', actor: 'agenticreplay' });
-      for (let i = 0; i < 6; i++) {
-        await writer.append({
-          type: 'note',
-          actor: 'agenticreplay',
-          attrs: { pad: 'g'.repeat(150) },
-        });
-      }
-      // Spilled to a blob, and only this later segment names its digest.
-      const referenced = await writer.append({
-        type: 'model.response',
-        actor: 'model',
-        payload: 'blob referenced only past the boundary '.repeat(400),
+  it.each(['intact', 'missing', 'truncated'])(
+    'keeps blobs from a later segment (%s)',
+    async (mode) => {
+      const root = await mkdtemp(join(tmpdir(), 'agenticreplay-gc-rot-'));
+      const out = new Output({ write: () => {}, isTTY: false });
+      const writer = await TraceWriter.create(join(root, '.agenticreplay', 'runs'), {
+        adapter: { id: 'test' },
+        argv: ['test'],
+        cwd: root,
+        agenticreplayVersion: '0.1.0',
+        storageLimits: { eventBytes: 700, runEventBytes: 64 * 1024 },
       });
-      await writer.append({ type: 'run.end', actor: 'agenticreplay' });
-      await writer.close(0);
+      try {
+        await writer.append({ type: 'run.start', actor: 'agenticreplay' });
+        for (let i = 0; i < 6; i++) {
+          await writer.append({
+            type: 'note',
+            actor: 'agenticreplay',
+            attrs: { pad: 'g'.repeat(150) },
+          });
+        }
+        // Spilled to a blob, and only this later segment names its digest.
+        const referenced = await writer.append({
+          type: 'model.response',
+          actor: 'model',
+          payload: 'blob referenced only past the boundary '.repeat(400),
+        });
+        await writer.append({ type: 'run.end', actor: 'agenticreplay' });
+        await writer.close(0);
 
-      const names = (await readdir(writer.runDir)).filter((n) =>
-        /^events(\.\d{6})?\.jsonl$/.test(n),
-      );
-      expect(names.length).toBeGreaterThan(1);
-      const blobsBefore = await readdir(join(writer.runDir, 'blobs'), { recursive: true });
-      expect(blobsBefore.length).toBeGreaterThan(0);
-      const digest = isBlobRef(referenced.payload)
-        ? referenced.payload.$blob.slice('sha256:'.length)
-        : undefined;
-      expect(digest, 'the payload should have spilled').toBeDefined();
+        const names = (await readdir(writer.runDir)).filter((n) =>
+          /^events(\.\d{6})?\.jsonl$/.test(n),
+        );
+        expect(names.length).toBeGreaterThan(1);
+        const blobsBefore = await readdir(join(writer.runDir, 'blobs'), { recursive: true });
+        expect(blobsBefore.length).toBeGreaterThan(0);
+        const digest = isBlobRef(referenced.payload)
+          ? referenced.payload.$blob.slice('sha256:'.length)
+          : undefined;
+        expect(digest, 'the payload should have spilled').toBeDefined();
+        if (mode !== 'intact') {
+          const paths = writer.eventPaths.slice(1);
+          const segments = await Promise.all(paths.map((path) => readFile(path, 'utf8')));
+          const index = segments.findIndex((text) => text.includes(digest!));
+          expect(index).toBeGreaterThanOrEqual(0);
+          if (mode === 'missing') await rm(paths[index]!);
+          else await writeFile(paths[index]!, '');
+        }
 
-      await gcCommand(parseArgs(['gc']), out, root);
+        await gcCommand(parseArgs(['gc']), out, root);
 
-      const blobsAfter = await readdir(join(writer.runDir, 'blobs'), { recursive: true });
-      expect(blobsAfter).toEqual(blobsBefore);
-      expect(
-        blobsAfter.some((name) => String(name).includes(digest!)),
-        'gc deleted a blob that a later segment references',
-      ).toBe(true);
-      // And the run still reads back whole, so nothing was silently pruned from the log either.
-      const reader = await TraceReader.open(writer.runDir);
-      expect(reader.problems()).toEqual([]);
-      expect(await reader.verifyIntegrity().then((r) => r.ok)).toBe(true);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
+        const blobsAfter = await readdir(join(writer.runDir, 'blobs'), { recursive: true });
+        expect(blobsAfter).toEqual(blobsBefore);
+        expect(
+          blobsAfter.some((name) => String(name).includes(digest!)),
+          'gc deleted a blob that a later segment references',
+        ).toBe(true);
+        // GC preserves both intact recordings and the evidence of prior damage.
+        const reader = await TraceReader.open(writer.runDir);
+        expect((await reader.verifyIntegrity()).ok).toBe(mode === 'intact');
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 });

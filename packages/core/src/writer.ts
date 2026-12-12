@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import { existsSync, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { mkdir, open, rename, writeFile, readFile, lstat, realpath, rm } from 'node:fs/promises';
+import { mkdir, open, rename, readFile, lstat, realpath, rm } from 'node:fs/promises';
 import { arch, platform } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import type {
@@ -19,14 +19,15 @@ import type {
 import {
   EVENT_LOG_FILE,
   INLINE_PAYLOAD_LIMIT,
+  MAX_EVENT_SEGMENTS,
   RUN_ID_PATTERN,
   SCHEMA_VERSION,
   assertEvent,
   assertManifest,
   eventSegmentFileName,
 } from '@agenticreplay/schema';
-import { BlobLimitError, BlobStore, sha256File } from './blobs.js';
-import { eventLogLayout, hashEventLog } from './event-log.js';
+import { BlobLimitError, BlobStore } from './blobs.js';
+import { checkEventLog, eventLogLayout, hashEventLog } from './event-log.js';
 import { REDACTION_POLICY_VERSION, Redactor } from './redaction.js';
 import { captureDirectoryName, firstUserPrompt } from './run-names.js';
 
@@ -264,18 +265,15 @@ export class TraceWriter {
   #git: Manifest['git'];
   #tail: Promise<unknown> = Promise.resolve();
   #sealed: Manifest | undefined;
+  #closing?: Promise<Manifest>;
+  #suspending?: Promise<void>;
   #capture: CaptureSummary | undefined;
   readonly #captureIssues = new Set<string>();
-  /** The file events are being appended to, and its 1-based index within the run. */
   #handle: FileHandle;
-  #segmentIndex: number;
-  #segmentName: string;
-  #segmentFirstSeq: number;
-  #segmentEvents: number;
-  /** The live file's size, tracked so it does not have to be stat'ed per event. */
-  #segmentBytes: number;
-  /** Every closed file of this run, in order. The live file is appended on seal. */
-  #closedSegments: { name: string; firstSeq: number; lastSeq: number; bytes: number }[] = [];
+  // One starting seq per file. Its position determines the file name, the next start its end.
+  readonly #starts: number[] = [0];
+  #segmentBytes = 0;
+  #closedBytes = 0;
   /**
    * Set once opening the next file has failed, so the same disk full or read-only mount is not
    * retried for every event that follows. The trace already holds what it recorded; repeating a
@@ -290,14 +288,6 @@ export class TraceWriter {
     redactor: Redactor,
     handle: FileHandle,
     limits: StorageLimits = {},
-    live?: {
-      index: number;
-      name: string;
-      firstSeq: number;
-      events: number;
-      bytes: number;
-      closed: { name: string; firstSeq: number; lastSeq: number; bytes: number }[];
-    },
   ) {
     this.#runId = runId;
     this.#runDir = runDir;
@@ -305,29 +295,21 @@ export class TraceWriter {
     this.#eventBytes = limits.eventBytes ?? 64 * 1024 * 1024;
     this.#runEventBytes = limits.runEventBytes ?? DEFAULT_RUN_EVENT_BYTES;
     this.#rotating = limits.runEventBytes !== undefined || limits.eventBytes === undefined;
-    this.#maxSegments = limits.eventSegments ?? DEFAULT_EVENT_SEGMENTS;
+    this.#maxSegments = Math.min(
+      limits.eventSegments ?? DEFAULT_EVENT_SEGMENTS,
+      MAX_EVENT_SEGMENTS,
+    );
     this.#redactor = redactor;
     this.#handle = handle;
     this.#base = base;
-    this.#segmentIndex = live?.index ?? 1;
-    this.#segmentName = live?.name ?? EVENT_LOG_FILE;
-    this.#segmentFirstSeq = live?.firstSeq ?? 0;
-    this.#segmentEvents = live?.events ?? 0;
-    this.#segmentBytes = live?.bytes ?? 0;
-    this.#closedSegments = [...(live?.closed ?? [])];
   }
 
-  /** The file events are appended to now. Rotation changes it; every segment is still this run. */
   get eventsPath(): string {
-    return join(this.#runDir, this.#segmentName);
+    return join(this.#runDir, eventSegmentFileName(this.#starts.length));
   }
 
-  /** Every file this run's events are in, in `seq` order, the live one last. */
   get eventPaths(): string[] {
-    return [
-      ...this.#closedSegments.map((segment) => join(this.#runDir, segment.name)),
-      this.eventsPath,
-    ];
+    return this.#starts.map((_, i) => join(this.#runDir, eventSegmentFileName(i + 1)));
   }
 
   static async create(
@@ -455,11 +437,25 @@ export class TraceWriter {
     // file. Discovery falls back to the directory when the manifest never recorded a segment list.
     const layout = await eventLogLayout(runDir, base);
     if (layout.segments.length === 0) throw new Error('unsafe recovery events');
+    if (layout.problems.length)
+      throw new Error('invalid recovery segments: ' + layout.problems.join(', '));
+    if (base.integrity) {
+      const { actual, problems } = await checkEventLog(layout);
+      if (problems.length || actual !== base.integrity.events_sha256)
+        throw new Error('invalid recovery segment integrity');
+    }
+    let totalBytes = 0;
+    let lastBytes = 0;
     for (const [position, segment] of layout.segments.entries()) {
       const segmentInfo = await lstat(segment.path);
       if (!segmentInfo.isFile() || segmentInfo.isSymbolicLink())
         throw new Error('unsafe recovery events');
-      if (segmentInfo.size === 0) continue;
+      lastBytes = segmentInfo.size;
+      totalBytes += lastBytes;
+      if (segmentInfo.size === 0) {
+        if (position < layout.segments.length - 1) throw new Error('empty recovery segment');
+        continue;
+      }
       const check = await open(segment.path, 'r');
       try {
         const last = Buffer.alloc(1);
@@ -470,10 +466,6 @@ export class TraceWriter {
       } finally {
         await check.close();
       }
-      // Only the last file may be short of events; an empty one before it is a rotation that wrote
-      // no event, which is not an event log this writer can continue either.
-      if (position < layout.segments.length - 1 && segmentInfo.size === 0)
-        throw new Error('empty recovery segment');
     }
 
     const last = layout.segments.at(-1)!;
@@ -484,53 +476,25 @@ export class TraceWriter {
       new Redactor({ envAllowlist: [], summarizeHits: true }),
       await open(last.path, 'a', FILE_MODE),
       limits,
-      {
-        index: last.index,
-        name: last.name,
-        firstSeq: 0,
-        events: 0,
-        bytes: (await lstat(last.path)).size,
-        closed: [],
-      },
     );
+    writer.#closedBytes = totalBytes - lastBytes;
+    writer.#segmentBytes = lastBytes;
     try {
-      /** Per-file extent rebuilt from the bytes, not from a manifest that may predate rotation. */
-      const extents: { name: string; firstSeq: number; lastSeq: number }[] = [];
       for (const segment of layout.segments) {
-        const isLive = segment.name === last.name;
-        const firstSeq = writer.#seq;
+        if (segment.index > 1) writer.#starts.push(writer.#seq);
         for await (const line of createInterface({
           input: createReadStream(segment.path),
           crlfDelay: Infinity,
         })) {
+          if (!line.trim()) throw new Error('blank recovery segment line');
           const event: TraceEvent = JSON.parse(line);
           assertEvent(event);
-          if (event.seq !== writer.#seq || writer.#closedEvent)
-            throw new Error('invalid recovery sequence');
-          if (event.type === 'run.start') {
-            if (event.seq !== 0) throw new Error('duplicate recovery start');
-            writer.#opened = true;
-          }
-          if (event.type === 'run.end') writer.#closedEvent = true;
-          writer.#seq++;
-          writer.#turn = event.turn;
+          if (event.seq !== writer.#seq) throw new Error('invalid recovery sequence');
+          writer.#checkNext(event);
+          writer.#advance(event);
           writer.#monoOffset = Math.max(writer.#monoOffset, event.mono_us);
           onEvent?.(event);
         }
-        const events = writer.#seq - firstSeq;
-        if (isLive) {
-          writer.#segmentFirstSeq = firstSeq;
-          writer.#segmentEvents = events;
-        } else {
-          extents.push({ name: segment.name, firstSeq, lastSeq: writer.#seq - 1 });
-        }
-      }
-      writer.#closedSegments = [];
-      for (const extent of extents) {
-        writer.#closedSegments.push({
-          ...extent,
-          bytes: (await lstat(join(runDir, extent.name))).size,
-        });
       }
       try {
         writer.#previousRedactions = JSON.parse(
@@ -542,11 +506,7 @@ export class TraceWriter {
       // Preserve the recovery path; a restarted run must not be renamed under its claim.
       writer.#sessionTitle = 'Codex turn';
       writer.#titlePriority = 3;
-      if (
-        writer.#closedEvent &&
-        base.ended_at &&
-        base.integrity?.events_sha256 === (await hashEventLog(layout.segments.map((s) => s.path)))
-      ) {
+      if (writer.#closedEvent && base.ended_at && base.integrity) {
         writer.#sealed = base;
         await writer.#handle.close();
         writer.#handleClosed = true;
@@ -570,7 +530,16 @@ export class TraceWriter {
 
   /** Drain and leave an unfinished run recoverable; shutdown is not host completion. */
   async suspend(): Promise<void> {
+    if (this.#closing) {
+      await this.#closing;
+      return;
+    }
+    if (this.#suspending) return this.#suspending;
     if (this.#sealed || this.#handleClosed) return;
+    return (this.#suspending = this.#suspend());
+  }
+
+  async #suspend(): Promise<void> {
     await this.#tail;
     this.markCaptureIncomplete('recorder_shutdown');
     try {
@@ -629,43 +598,25 @@ export class TraceWriter {
     this.#capture = { ...this.#capture, status: 'incomplete', issues: [...this.#captureIssues] };
   }
 
+  #checkNext({ type, causes }: Pick<EventInit, 'type' | 'causes'>): void {
+    if (this.#closedEvent) throw new Error(`run ${this.#runId} already has a run.end`);
+    if (type === 'run.start' && this.#seq !== 0) throw new Error('run.start belongs at seq 0');
+    if (type === 'run.end' && !this.#opened)
+      throw new Error(`run ${this.#runId} has no run.start to close`);
+    if (causes?.some((cause) => !Number.isSafeInteger(cause) || cause < 0 || cause >= this.#seq))
+      throw new Error('every cause must refer to a previous event');
+  }
+
+  #advance(event: TraceEvent): void {
+    if (event.type === 'run.start') this.#opened = true;
+    if (event.type === 'run.end') this.#closedEvent = true;
+    this.#turn = event.turn;
+    this.#seq++;
+  }
+
   async append(init: EventInit): Promise<TraceEvent> {
-    if (this.#sealed) throw new Error(`run ${this.#runId} is closed`);
-    // SPEC §2.3: `run.start` AND `run.end` BRACKET THE RUN, EXACTLY ONE OF EACH.
-    //
-    // Nothing enforced that here, and three commands got it wrong in three different ways —
-    // `record --mcp-config` put a note at seq 0, `attach` wrote neither event, and a fork opened
-    // on `fork`. All three produced traces that look fine to `agenticreplay show`, `agenticreplay replay` and the
-    // viewer, and that no gateway will take:
-    //
-    //   invalid trace: run.start at seq 1, must be seq 0
-    //   invalid trace: 0 run.start and 1 run.end events (exactly one of each)
-    //
-    // The cost of finding out late is the whole recording: the user learns at `agenticreplay push`, after
-    // the agent session is over, that there is nothing to push. Refusing the write is the only
-    // point where the mistake is still cheap — it fails in the developer's own test run, at the
-    // line that wrote the wrong event, rather than in someone else's terminal a week later.
-    // Only the three a fragment cannot reach innocently. "seq 0 must BE run.start" would be the
-    // stronger rule and is wrong here: this writer is also how fixtures and conformance vectors
-    // are built, and a deliberate fragment is allowed to hold a few events and no bracket at all.
-    // These three are violations however the trace is meant to be used.
-    if (init.type === 'run.start' && this.#seq !== 0) {
-      throw new Error(
-        `run.start belongs at seq 0 (spec §2.3); run ${this.#runId} tried to write it at seq ` +
-          `${this.#seq}, behind ${this.#opened ? 'a run.start that is already there' : 'events that were written first'}. ` +
-          'Append it before any capture layer can write.',
-      );
-    }
-    if (init.type === 'run.end' && !this.#opened) {
-      throw new Error(
-        `run ${this.#runId} has no run.start to close: the spec brackets a run with exactly one ` +
-          'of each (spec §2.3), and a gateway refuses the push — "0 run.start and 1 run.end ' +
-          'events". Append run.start as the run opens.',
-      );
-    }
-    if (init.type === 'run.end' && this.#closedEvent) {
-      throw new Error(`run ${this.#runId} already has a run.end; the spec allows exactly one`);
-    }
+    if (this.#closing || this.#suspending || this.#sealed || this.#handleClosed)
+      throw new Error(`run ${this.#runId} is closed`);
     // Clocks are read at call time so they describe the event, not the queue drain; seq is
     // assigned inside the queue so a rejected event leaves no hole in the dense order.
     const when = init.occurredAt ?? new Date();
@@ -676,18 +627,32 @@ export class TraceWriter {
     const mono_us = init.occurredAt
       ? Math.max(0, (when.getTime() - this.#startedAtMs) * 1000)
       : this.#monoOffset + Number((process.hrtime.bigint() - this.#started) / 1000n);
-    const turn = init.turn ?? this.#turn;
-    this.#turn = turn;
-    const written = this.#tail.then(() => this.#write(ts, mono_us, turn, init));
-    this.#tail = written.catch(() => {
-      this.markCaptureIncomplete('event_write_failed');
+    // Check the persisted prefix inside the same queue that assigns seq. A failed write
+    // consumes neither a position nor a bracket. Standalone fragments remain legal.
+    const written = this.#tail.then(() => {
+      this.#checkNext(init);
+      return this.#write(ts, mono_us, init.turn ?? this.#turn, init).catch((error) => {
+        this.markCaptureIncomplete('event_write_failed');
+        throw error;
+      });
     });
+    this.#tail = written.catch(() => undefined);
     return written;
   }
 
   async close(exitCode?: number): Promise<Manifest> {
     if (this.#sealed) return this.#sealed;
+    if (this.#suspending) throw new Error('cannot close a suspended run');
+    // A failed publication may be retried, but never admit new work during the drain.
+    return (this.#closing ??= this.#seal(exitCode).finally(() => {
+      this.#closing = undefined;
+    }));
+  }
+
+  async #seal(exitCode?: number): Promise<Manifest> {
     await this.#tail;
+    if (this.#starts.length > 1 && this.#starts.at(-1) === this.#seq)
+      throw new Error('cannot seal an empty trailing segment');
     if (!this.#handleClosed) {
       await this.#handle.sync();
       await this.#handle.close();
@@ -695,11 +660,24 @@ export class TraceWriter {
     }
 
     const blobs = await this.#blobs.count();
-    // Every file of the run, described as it now stands. One file keeps the manifest
-    // byte-identical to what it always was; a rotation records the order a reader must follow.
-    const segments = await this.#sealSegments();
+    const segments: TraceSegment[] = [];
+    const paths = this.eventPaths;
     const eventsSha256 = await hashEventLog(
-      segments.map((segment) => join(this.#runDir, segment.name)),
+      paths,
+      paths.length > 1
+        ? (i, bytes, sha256, lines) => {
+            const first = this.#starts[i]!;
+            const next = this.#starts[i + 1] ?? this.#seq;
+            if (lines !== next - first) throw new Error('event count changed before sealing');
+            segments.push({
+              name: eventSegmentFileName(i + 1),
+              first_seq: first,
+              last_seq: next - 1,
+              bytes,
+              sha256,
+            });
+          }
+        : undefined,
     );
     const rawManifest: Manifest = {
       ...this.#base,
@@ -765,17 +743,12 @@ export class TraceWriter {
     return manifest;
   }
 
-  /** Bytes already closed into earlier files, which the whole-run budget counts too. */
-  #closedBytes(): number {
-    return this.#closedSegments.reduce((total, segment) => total + segment.bytes, 0);
-  }
-
   /** Whether another file may be opened, ignoring what it would contain. */
   #mayOpenNext(): boolean {
     if (!this.#rotating) return false;
     if (this.#rotationStopped !== undefined) return false;
-    if (this.#segmentIndex >= this.#maxSegments) return false;
-    return this.#closedBytes() + this.#segmentBytes < this.#runEventBytes;
+    if (this.#starts.length >= this.#maxSegments) return false;
+    return this.#closedBytes + this.#segmentBytes < this.#runEventBytes;
   }
 
   /** Why rotation cannot continue, as the issue a trace records when it stops. */
@@ -784,7 +757,7 @@ export class TraceWriter {
     if (!this.#rotating) return 'event_storage_limit';
     if (this.#rotationStopped === 'rotation_failed') return 'event_segment_unwritable';
     if (this.#rotationStopped === 'run_event_limit') return 'run_event_limit';
-    if (this.#rotationStopped === 'segment_limit' || this.#segmentIndex >= this.#maxSegments)
+    if (this.#rotationStopped === 'segment_limit' || this.#starts.length >= this.#maxSegments)
       return 'segment_limit';
     return 'run_event_limit';
   }
@@ -814,11 +787,8 @@ export class TraceWriter {
       }
       return false;
     }
-    const nextIndex = this.#segmentIndex + 1;
+    const nextIndex = this.#starts.length + 1;
     const nextName = eventSegmentFileName(nextIndex);
-    const closedName = this.#segmentName;
-    const closedFirst = this.#segmentFirstSeq;
-    const closedEvents = this.#segmentEvents;
     let next: FileHandle;
     try {
       // O_APPEND follows the truncated EOF after rolling back a partial write.
@@ -847,7 +817,6 @@ export class TraceWriter {
     }
     // Close the finished file before the new one becomes live: the handle is the writer's notion
     // of "where events go", and two of them at once would let a queued write land in the wrong one.
-    const closedBytes = (await this.#handle.stat()).size;
     try {
       // A failed flush is not a reason to keep the old file open; the bytes are in the page cache
       // and the file stays readable either way.
@@ -862,58 +831,18 @@ export class TraceWriter {
       this.markCaptureIncomplete('event_segment_unwritable');
       throw error;
     }
-    if (closedEvents > 0) {
-      this.#closedSegments.push({
-        name: closedName,
-        firstSeq: closedFirst,
-        lastSeq: closedFirst + closedEvents - 1,
-        bytes: closedBytes,
-      });
-    }
     this.#handle = next;
-    this.#segmentIndex = nextIndex;
-    this.#segmentName = nextName;
-    this.#segmentFirstSeq = this.#seq;
-    this.#segmentEvents = 0;
+    this.#closedBytes += this.#segmentBytes;
+    this.#starts.push(this.#seq);
     this.#segmentBytes = 0;
     return true;
-  }
-
-  /**
-   * Every file of the run with its identity, for the manifest.
-   *
-   * The live file is included as it stands. A run that never rotated returns exactly one entry and
-   * the caller leaves it out of the manifest: one file is the format that already existed, and a
-   * reader that predates rotation must keep opening those runs unchanged.
-   */
-  async #sealSegments(): Promise<TraceSegment[]> {
-    const live = {
-      name: this.#segmentName,
-      firstSeq: this.#segmentFirstSeq,
-      lastSeq: this.#seq - 1,
-      bytes: (await lstat(this.eventsPath)).size,
-    };
-    const all = [...this.#closedSegments, live];
-    const out: TraceSegment[] = [];
-    for (const segment of all) {
-      // An empty file is not evidence, and recording it would claim a range no event occupies.
-      if (segment.lastSeq < segment.firstSeq) continue;
-      out.push({
-        name: segment.name,
-        first_seq: segment.firstSeq,
-        last_seq: segment.lastSeq,
-        bytes: segment.bytes,
-        sha256: await sha256File(join(this.#runDir, segment.name)),
-      });
-    }
-    return out;
   }
 
   async #write(ts: string, mono_us: number, turn: number, init: EventInit): Promise<TraceEvent> {
     const seq = this.#seq;
     const removed: string[] = [];
     const transformations: CaptureTransformation[] = [...(init.transformations ?? [])];
-    let before = (await this.#handle.stat()).size;
+    let before = this.#segmentBytes;
     let omission: string | undefined;
     let payload = init.payload;
     // Omit early only when nothing can take the payload: a full file is not a reason on its own,
@@ -1055,15 +984,17 @@ export class TraceWriter {
       ) as CaptureTransformation[];
     }
 
-    const fitEvent = (): string => {
+    const fitEvent = (line: string): string => {
       // A write that does not fit is not a storage failure when the run can continue in the next
       // file: the omission is this event's only, and the run's own budget is what decides whether
       // the event exists at all. Recording an issue here is what made a healthy rotated run report
       // `event_storage_limit` for the single event that straddled a boundary.
       let omitted = omission;
-      if (omitted) out.attrs = { ...out.attrs, payload_omitted: omitted };
-      let line = `${JSON.stringify(out)}\n`;
-      const closed = this.#closedBytes();
+      if (omitted) {
+        out.attrs = { ...out.attrs, payload_omitted: omitted };
+        line = `${JSON.stringify(out)}\n`;
+      }
+      const closed = this.#closedBytes;
       const endsInFile = before + Buffer.byteLength(line) <= this.#eventBytes;
       // The run budget only applies to a run that can continue into another file. For a caller
       // that asked for one bounded file, `eventBytes` is the whole bound and adding a second one
@@ -1135,7 +1066,8 @@ export class TraceWriter {
     // throw away a payload the rest of the run has room for. `before > 0` is what keeps an event
     // larger than a whole file from being followed by an endless run of empty ones — the omission
     // path below then writes its bounded record into the file that was just opened.
-    const plannedBytes = Buffer.byteLength(`${JSON.stringify(out)}\n`);
+    const planned = `${JSON.stringify(out)}\n`;
+    const plannedBytes = Buffer.byteLength(planned);
     if (before > 0 && before + plannedBytes > this.#eventBytes && (await this.#rotate())) {
       before = 0;
     }
@@ -1153,7 +1085,7 @@ export class TraceWriter {
       // up with a stream and one that does not.
       this.#segmentBytes = before + Buffer.byteLength(line);
     };
-    const line = fitEvent();
+    const line = fitEvent(planned);
     if (blob) {
       try {
         await blob.publish(() => writeLine(line));
@@ -1162,12 +1094,11 @@ export class TraceWriter {
         omission = 'blob_storage_limit';
         this.markCaptureIncomplete(omission);
         delete out.payload;
-        await writeLine(fitEvent());
+        await writeLine(fitEvent(planned));
       }
     } else {
       await writeLine(line);
     }
-    this.#segmentEvents += 1;
     if (init.type === 'run.start' || init.type === 'session.snapshot') {
       const title = init.attrs?.session_title ?? init.attrs?.title;
       if (typeof title === 'string' && title.trim() && this.#titlePriority < 2) {
@@ -1192,9 +1123,7 @@ export class TraceWriter {
       }
     }
     // Set after the write, not before it: a bracket that failed to reach disk is not one.
-    if (out.type === 'run.start') this.#opened = true;
-    if (out.type === 'run.end') this.#closedEvent = true;
-    this.#seq = seq + 1;
+    this.#advance(out);
     return out;
   }
 }
