@@ -1,6 +1,6 @@
 {
   "name": "@agenticreplay/adapters",
-  "version": "0.1.34",
+  "version": "0.1.35",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -17,11 +17,11 @@
     "dist"
   ],
   "dependencies": {
-    "@agenticreplay/core": "0.1.34",
-    "@agenticreplay/node-instrument": "0.1.34",
-    "@agenticreplay/plugin-api": "0.1.34",
-    "@agenticreplay/proxy": "0.1.34",
-    "@agenticreplay/shell-shim": "0.1.34"
+    "@agenticreplay/core": "0.1.35",
+    "@agenticreplay/node-instrument": "0.1.35",
+    "@agenticreplay/plugin-api": "0.1.35",
+    "@agenticreplay/proxy": "0.1.35",
+    "@agenticreplay/shell-shim": "0.1.35"
   },
   "engines": {
     "node": ">=24.0.0"
