@@ -1,6 +1,6 @@
 {
   "name": "@agenticreplay/shell-shim",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -17,8 +17,8 @@
     "dist"
   ],
   "dependencies": {
-    "@agenticreplay/schema": "0.1.35",
-    "@agenticreplay/core": "0.1.35"
+    "@agenticreplay/schema": "0.1.36",
+    "@agenticreplay/core": "0.1.36"
   },
   "engines": {
     "node": ">=24.0.0"
