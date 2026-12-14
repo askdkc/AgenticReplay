@@ -1,6 +1,6 @@
 {
   "name": "agenticreplay",
-  "version": "0.1.36",
+  "version": "0.1.37",
   "mcpName": "io.github.askdkc/agenticreplay",
   "type": "module",
   "license": "Apache-2.0",
@@ -37,15 +37,15 @@
     "directory": "packages/cli"
   },
   "dependencies": {
-    "@agenticreplay/schema": "0.1.36",
-    "@agenticreplay/plugin-api": "0.1.36",
-    "@agenticreplay/core": "0.1.36",
-    "@agenticreplay/proxy": "0.1.36",
-    "@agenticreplay/providers": "0.1.36",
-    "@agenticreplay/adapters": "0.1.36",
-    "@agenticreplay/fs-capture": "0.1.36",
-    "@agenticreplay/viewer": "0.1.36",
-    "@agenticreplay/mcp-shim": "0.1.36",
-    "@agenticreplay/shell-shim": "0.1.36"
+    "@agenticreplay/schema": "0.1.37",
+    "@agenticreplay/plugin-api": "0.1.37",
+    "@agenticreplay/core": "0.1.37",
+    "@agenticreplay/proxy": "0.1.37",
+    "@agenticreplay/providers": "0.1.37",
+    "@agenticreplay/adapters": "0.1.37",
+    "@agenticreplay/fs-capture": "0.1.37",
+    "@agenticreplay/viewer": "0.1.37",
+    "@agenticreplay/mcp-shim": "0.1.37",
+    "@agenticreplay/shell-shim": "0.1.37"
   }
 }

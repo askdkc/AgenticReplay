@@ -1,6 +1,6 @@
 {
   "name": "@agenticreplay/proxy",
-  "version": "0.1.36",
+  "version": "0.1.37",
   "type": "module",
   "license": "Apache-2.0",
   "repository": {
@@ -17,10 +17,10 @@
     "dist"
   ],
   "dependencies": {
-    "@agenticreplay/core": "0.1.36",
-    "@agenticreplay/plugin-api": "0.1.36",
-    "@agenticreplay/providers": "0.1.36",
-    "@agenticreplay/schema": "0.1.36",
+    "@agenticreplay/core": "0.1.37",
+    "@agenticreplay/plugin-api": "0.1.37",
+    "@agenticreplay/providers": "0.1.37",
+    "@agenticreplay/schema": "0.1.37",
     "ws": "^8.23.1"
   },
   "engines": {
