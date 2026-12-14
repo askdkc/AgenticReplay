@@ -13,7 +13,10 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { callConfiguredTargets } from './proxy-call.mjs';
 
 if (process.env.AGENTICREPLAY_TEST_ENV_OUT) {
-  writeFileSync(process.env.AGENTICREPLAY_TEST_ENV_OUT, JSON.stringify(process.env, null, 2));
+  writeFileSync(
+    process.env.AGENTICREPLAY_TEST_ENV_OUT,
+    JSON.stringify({ ...process.env, AGENTICREPLAY_TEST_HAS_IPC: String(!!process.send) }, null, 2),
+  );
 }
 
 // The run CA's private key, copied out by the child exactly as an attacker with the agent's own
@@ -27,6 +30,18 @@ if (process.env.AGENTICREPLAY_TEST_CA_KEY_OUT && process.env.NODE_EXTRA_CA_CERTS
 const trust = [];
 for (const path of [process.env.NODE_EXTRA_CA_CERTS, process.env.AGENTICREPLAY_TEST_ORIGIN_CA]) {
   if (path && existsSync(path)) trust.push(readFileSync(path, 'utf8'));
+}
+
+if (process.env.AGENTICREPLAY_TEST_REGISTER) {
+  if (!process.send) throw new Error('missing registration channel');
+  for (const [id, origin] of JSON.parse(process.env.AGENTICREPLAY_TEST_REGISTER).entries()) {
+    const reply = await new Promise((resolve) => {
+      process.once('message', resolve);
+      process.send({ type: 'tls.register', id, origin });
+    });
+    if (reply.type !== 'tls.registered' || reply.id !== id || reply.ok !== (id !== 0))
+      throw new Error('unexpected registration reply');
+  }
 }
 
 const results = await callConfiguredTargets(trust);

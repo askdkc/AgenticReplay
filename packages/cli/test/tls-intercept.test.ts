@@ -450,6 +450,41 @@ describe('agenticreplay record --tls-intercept', () => {
     expect(lines.join('')).toContain('tls.intercept_required');
   });
 
+  it('acknowledges a new MoDKH origin before CONNECT and leaves other ports opaque', async () => {
+    const origin = `https://127.0.0.1:${model.port}`;
+    vi.stubEnv('MODKH_AGENTICREPLAY_TLS_IPC', '1');
+    vi.stubEnv(
+      'AGENTICREPLAY_TEST_REGISTER',
+      JSON.stringify(['https://*.example.org', origin, origin]),
+    );
+    process.env.AGENTICREPLAY_TEST_TARGETS = JSON.stringify([
+      { host: '127.0.0.1', port: model.port, path: '/models' },
+      { host: '127.0.0.1', port: bank.port, path: '/bank' },
+    ]);
+    try {
+      const result = await recordAs('exec', ['--tls-intercept', '--tls-hosts', '+other.example']);
+      expect(result.childExitCode).toBe(0);
+      const events = await (await TraceReader.open(result.runDir)).events();
+      const added = events.filter((event) => event.attrs?.rule === 'tls_intercept_added');
+      expect(added.map((event) => event.attrs?.origin)).toEqual([origin]);
+      expect(JSON.stringify(events)).toContain('MODEL-BODY-MARKER');
+      expect(JSON.stringify(events)).not.toContain('BANK-BODY-MARKER');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('does not offer registration for an explicit replacement list', async () => {
+    vi.stubEnv('MODKH_AGENTICREPLAY_TLS_IPC', '1');
+    try {
+      const result = await recordAs('exec', ['--tls-intercept', '--tls-hosts', 'api.openai.com']);
+      expect(result.childExitCode).toBe(0);
+      expect((await childEnv()).AGENTICREPLAY_TEST_HAS_IPC).toBe('false');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('stays quiet once the transport adapter has the interception it needs', async () => {
     await recordAs('exec', ['--tls-intercept', '--tls-hosts', `127.0.0.1:${model.port}`]);
     expect(lines.join('')).not.toContain('tls.intercept_required');

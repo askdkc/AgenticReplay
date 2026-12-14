@@ -15,6 +15,13 @@ clients that use `fetch` with a hard-coded provider URL. `exec --tls-intercept` 
 for configured TLS hosts when an environment redirect is unavailable. Check `agenticreplay doctor`
 for local prerequisites and `agenticreplay list` after recording.
 
+When MoDKH launches `record exec --tls-intercept`, it can opt into a private Node IPC channel
+with `MODKH_AGENTICREPLAY_TLS_IPC=1`. Selecting a new provider in MoDKH registers its HTTPS
+origin before the first connection. The recorder adds only that host and port for the rest of
+the run and writes a `tls_intercept_added` note. Other connections to the same origin will
+also be decrypted. The channel accepts no wildcard, path, query or credentials. An explicit
+replacement list (`--tls-hosts a,b`) disables this channel. The default list stays unchanged.
+
 MoDKH can record tool execution even when the conversation ends before the next model request.
 Set `MODKH_TOOL_RECORD_FILE` to an absolute JSONL file path before starting a compatible MoDKH
 CLI. During recording, AgenticReplay gives the child a separate run-specific file for these

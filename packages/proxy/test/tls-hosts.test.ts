@@ -9,6 +9,28 @@ import { DEFAULT_TLS_HOSTS, HostPolicy, resolveTlsHosts } from '../src/tls-hosts
  * matching semantics than about what the tool refuses to look at.
  */
 describe('TLS interception host policy', () => {
+  it('adds only an exact HTTPS origin to the current policy', () => {
+    const policy = HostPolicy.from(DEFAULT_TLS_HOSTS);
+    expect(policy.addOrigin('https://opencode.ai')).toBe(true);
+    expect(policy.addOrigin('https://opencode.ai')).toBe(false);
+    expect(policy.addOrigin('https://api.openai.com')).toBe(false);
+    expect(policy.allows('opencode.ai', 443)).toBe(true);
+    expect(policy.allows('opencode.ai', 8443)).toBe(false);
+    expect(policy.allows('other.opencode.ai', 443)).toBe(false);
+    expect(HostPolicy.from(DEFAULT_TLS_HOSTS).allows('opencode.ai', 443)).toBe(false);
+    for (const origin of [
+      'https://*.example.org',
+      'https://a,b',
+      'http://example.org',
+      'https://example.org:0',
+      'https://key@example.org',
+      'https://example.org/path',
+      'https://example.org?secret',
+    ])
+      expect(() => policy.addOrigin(origin)).toThrow();
+    expect(policy.allows('example.org', 443)).toBe(false);
+  });
+
   it('intercepts a host named exactly', () => {
     const policy = HostPolicy.from(['api.openai.com']);
     expect(policy.allows('api.openai.com', 443)).toBe(true);

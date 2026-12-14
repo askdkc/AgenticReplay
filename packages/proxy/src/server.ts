@@ -385,6 +385,8 @@ export interface ProxyStats {
 }
 
 export interface TlsInterceptInfo {
+  /** Register a single HTTPS origin on this proxy only. Returns false if already covered. */
+  addOrigin(origin: string): boolean;
   /** The hosts that will be decrypted, as written. */
   hosts: string;
   /** SHA-256 of the run CA, so the certificate on disk can be matched to this run. */
@@ -1729,7 +1731,10 @@ export async function createProxy(options: ProxyOptions): Promise<ProxyHandle> {
     ...(options.tls && interception
       ? {
           tls: {
-            hosts: interception.policy.describe(),
+            get hosts() {
+              return interception.policy.describe();
+            },
+            addOrigin: (origin: string) => interception.policy.addOrigin(origin),
             fingerprint: options.tls.ca.fingerprint,
             caCertPath: options.tls.ca.certPath,
             caBundlePath: options.tls.ca.bundlePath,

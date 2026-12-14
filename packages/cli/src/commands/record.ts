@@ -654,6 +654,30 @@ async function runRecording(
         writer.markCaptureIncomplete('modkh_transport_unavailable');
       }
     }
+    // Only a cooperating direct child may extend an additive policy. Never expose a
+    // registration route on the proxy or override an operator's replacement list.
+    const tlsInfo = proxy.tls;
+    const registerOrigin =
+      tlsInfo &&
+      adapter.id === 'exec' &&
+      process.env.MODKH_AGENTICREPLAY_TLS_IPC === '1' &&
+      args.list('tls-hosts').every((host) => host.startsWith('+'))
+        ? (origin: string) => {
+            if (!tlsInfo.addOrigin(origin)) return;
+            const atTurn = turn;
+            out.warn('tls.intercept_added', { origin });
+            writes.push(() =>
+              captureOptional(() =>
+                writer.append({
+                  type: 'note',
+                  actor: 'agenticreplay',
+                  turn: atTurn,
+                  attrs: { rule: 'tls_intercept_added', origin },
+                }),
+              ),
+            );
+          }
+        : undefined;
     let childResult: ChildResult;
     const restoreOutput = out.deferTerminal();
     try {
@@ -664,6 +688,7 @@ async function runRecording(
         launch.cwd ?? cwd,
         // Under --json, stdout is the result document. The agent's own output must not land in it.
         args.bool('json'),
+        registerOrigin,
       );
     } finally {
       restoreOutput();
@@ -1051,6 +1076,7 @@ async function runChild(
   env: NodeJS.ProcessEnv,
   cwd: string,
   quietStdout = false,
+  registerOrigin?: (origin: string) => void,
 ): Promise<ChildResult> {
   // Resolved the way detection resolves, so a launcher never reports ENOENT for an agent that
   // `agenticreplay doctor` just called present.
@@ -1060,8 +1086,29 @@ async function runChild(
       env,
       cwd,
       shell: target.shell,
-      stdio: quietStdout ? ['inherit', 'pipe', 'inherit'] : 'inherit',
+      stdio: [
+        'inherit',
+        quietStdout ? 'pipe' : 'inherit',
+        'inherit',
+        ...(registerOrigin ? ['ipc' as const] : []),
+      ],
     });
+    if (registerOrigin) {
+      child.on('message', (message: unknown) => {
+        if (!message || typeof message !== 'object') return;
+        const { type, id, origin } = message as Record<string, unknown>;
+        if (type !== 'tls.register' || !Number.isSafeInteger(id) || typeof origin !== 'string')
+          return;
+        let ok = false;
+        try {
+          registerOrigin(origin);
+          ok = true;
+        } catch {
+          /* Never echo an invalid origin, which could contain credentials. */
+        }
+        if (child.connected) child.send({ type: 'tls.registered', id, ok }, () => {});
+      });
+    }
     child.stdout?.pipe(process.stderr);
     // Forward interrupts so Ctrl-C reaches the agent rather than orphaning it behind the proxy.
     let forwarded = false;

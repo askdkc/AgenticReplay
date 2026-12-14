@@ -188,6 +188,25 @@ export class HostPolicy {
     return new HostPolicy(parsed);
   }
 
+  /** Add a single canonical HTTPS origin for future CONNECTs in this run. No policy syntax. */
+  addOrigin(origin: string): boolean {
+    const url = URL.parse(origin);
+    if (
+      !url ||
+      url.protocol !== 'https:' ||
+      url.origin !== origin ||
+      url.port === '0' ||
+      url.hostname.length > 253 ||
+      !/^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?|\[[a-f0-9:]+\])$/.test(url.hostname)
+    )
+      throw new Error('expected an exact HTTPS origin');
+    const port = Number(url.port || 443);
+    const pattern = parsePattern(`${url.hostname}:${port}`);
+    if (this.allows(pattern.host, port)) return false;
+    this.#patterns.push(pattern);
+    return true;
+  }
+
   allows(host: string, port: number): boolean {
     const target = normalizeHost(host);
     return this.#patterns.some((p) => {
